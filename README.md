@@ -1,4 +1,3 @@
-<<<<<<< HEAD
 # VnExpress Raw Crawler
 
 Hệ thống cào **toàn bộ thông tin thô** của một bài báo VnExpress: HTML gốc, metadata,
@@ -199,6 +198,3 @@ viết thêm adapter trong `extractor.py` (hoặc tách `extractors/<site>.py`) 
 
 `pipeline.py` chỉ phụ thuộc vào dict kết quả của `extract_page`, nên không cần
 sửa khi thêm site.
-=======
-# vn-news-bigdata
->>>>>>> befd28d676a3cce68d955349de1926e43aaf5a04
