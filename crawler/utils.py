@@ -27,6 +27,7 @@ def clean_text(value: str | None, *, keep_newlines: bool = False) -> str:
     else:
         text = _WS_RE.sub(" ", text).strip()
         text = text.replace("\n", " ")
+    text = re.sub(r"\s+([,.;:!?])", r"\1", text)
     return _NEWLINE_RE.sub("\n\n", text).strip()
 
 

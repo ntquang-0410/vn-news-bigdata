@@ -10,7 +10,7 @@ from . import __version__
 from .comments import fetch_comments
 from .extractor import extract_page
 from .fetcher import Fetcher, FetchError
-from .storage import download_images, write_json, write_text
+from .artifacts import download_images, write_json, write_text
 from .utils import slugify, utc_now_iso
 
 
@@ -58,7 +58,7 @@ def crawl(
     # HTML gốc nguyên bản
     write_text(target / "page.html", html)
 
-    # Bình luận
+    # Bình luận (API công khai hiện chỉ có ở VnExpress)
     comments: dict[str, Any] = {
         "available": False,
         "error": "disabled",
@@ -67,16 +67,24 @@ def crawl(
     }
     if get_comments:
         config = data.get("comments_config") or {}
-        site_id = config.get("site_id") or data["meta"]["lookup"].get("tt_site_id_new") or 1003497
+        site_name = data["source"].get("site_name")
         if article_id:
+            site_id = (
+                config.get("site_id")
+                or data["meta"]["lookup"].get("tt_site_id_new")
+                or 1003497
+            )
             comments = fetch_comments(
                 fetcher,
+                site_name=site_name,
                 article_id=article_id,
                 site_id=site_id,
                 object_type=int(config.get("article_type") or 1),
                 max_pages=max_comment_pages,
                 referer=url,
             )
+            if config.get("comment_count_hint") is not None:
+                comments["comment_count_hint"] = config["comment_count_hint"]
         else:
             comments = {
                 "available": False,
@@ -88,9 +96,14 @@ def crawl(
     # Ảnh (tuỳ chọn)
     image_report: list[dict[str, Any]] = []
     if save_images:
+        image_urls = (
+            data["article"].get("primary_image_urls")
+            or data["article"].get("image_urls")
+            or []
+        )
         image_report = download_images(
             fetcher,
-            data["article"].get("image_urls") or [],
+            image_urls,
             target / "images",
             referer=url,
         )
@@ -99,12 +112,15 @@ def crawl(
 
     article = data["article"]
     comments_summary = {
+        "site": comments.get("site"),
         "available": comments.get("available"),
         "error": comments.get("error"),
         "total": comments.get("total"),
         "totalitem": comments.get("totalitem"),
         "reply_total": comments.get("reply_total"),
+        "reply_fetched": comments.get("reply_fetched"),
         "fetched": comments.get("fetched"),
+        "comment_count_hint": comments.get("comment_count_hint"),
     }
 
     # JSON tổng hợp

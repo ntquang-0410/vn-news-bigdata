@@ -2,4 +2,16 @@ __pycache__/
 *.pyc
 .venv/
 output/
+data/
+drive_export/
+state/
+.drive_staging/
 .DS_Store
+
+# Cấu hình cá nhân / bí mật - không commit
+.env
+.env.*
+!.env.example
+*.log
+rclone.conf
+client_secret*.json

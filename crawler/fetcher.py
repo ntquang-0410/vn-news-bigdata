@@ -1,10 +1,12 @@
-"""Tầng HTTP: retry, headers giống trình duyệt, lưu thông tin phản hồi."""
+"""Tầng HTTP: retry, headers giống trình duyệt, rate-limit theo domain, thread-safe."""
 
 from __future__ import annotations
 
+import threading
 import time
 from dataclasses import dataclass, field
 from typing import Any
+from urllib.parse import urlparse
 
 import requests
 from requests.adapters import HTTPAdapter
@@ -26,6 +28,7 @@ DEFAULT_HEADERS = {
     "Pragma": "no-cache",
     "Upgrade-Insecure-Requests": "1",
 }
+RETRYABLE_STATUS = {429, 500, 502, 503, 504}
 
 
 class FetchError(RuntimeError):
@@ -62,43 +65,107 @@ class FetchResult:
 
 
 class Fetcher:
+    """HTTP client dùng chung cho đa luồng.
+
+    - Mỗi thread có ``requests.Session`` riêng (thread-local).
+    - ``rate_limit`` (request/giây/domain) dùng khi crawl đa luồng để không
+      vượt giới hạn của từng site; ``delay`` giữ hành vi tuần tự cũ.
+    - Gặp 429/5xx sẽ retry với exponential backoff + Retry-After, đồng thời
+      tạm cooldown domain đó cho tất cả thread.
+    """
+
     def __init__(
         self,
         *,
         timeout: float = 30.0,
         retries: int = 3,
         delay: float = 0.8,
+        rate_limit: float = 0.0,
         proxy: str | None = None,
     ) -> None:
         self.timeout = timeout
+        self.retries = max(0, int(retries))
         self.delay = delay
-        self.session = requests.Session()
-        self.session.headers.update(DEFAULT_HEADERS)
-        if proxy:
-            self.session.proxies.update({"http": proxy, "https": proxy})
+        self.rate_limit = max(0.0, float(rate_limit or 0.0))
+        self.min_interval = 1.0 / self.rate_limit if self.rate_limit > 0 else 0.0
+        self.proxy = proxy
 
+        self._local = threading.local()
+        self._states: dict[str, dict[str, Any]] = {}
+        self._states_lock = threading.Lock()
+        self._global_lock = threading.Lock()
+        self._last_request = 0.0
+
+    # ------------------------------------------------------------------
+    # Session / throttling
+    # ------------------------------------------------------------------
+
+    def _build_session(self) -> requests.Session:
+        session = requests.Session()
+        session.headers.update(DEFAULT_HEADERS)
+        if self.proxy:
+            session.proxies.update({"http": self.proxy, "https": self.proxy})
         retry = Retry(
-            total=retries,
-            connect=retries,
-            read=retries,
-            status=retries,
+            total=self.retries,
+            connect=self.retries,
+            read=self.retries,
+            # Status 429/5xx do vòng lặp bên dưới xử lý để có cooldown domain
+            status=0,
             backoff_factor=0.6,
-            status_forcelist=(429, 500, 502, 503, 504),
             allowed_methods=frozenset({"GET", "HEAD"}),
             raise_on_status=False,
         )
-        adapter = HTTPAdapter(max_retries=retry, pool_connections=10, pool_maxsize=10)
-        self.session.mount("https://", adapter)
-        self.session.mount("http://", adapter)
-        self._last_request = 0.0
+        adapter = HTTPAdapter(max_retries=retry, pool_connections=16, pool_maxsize=16)
+        session.mount("https://", adapter)
+        session.mount("http://", adapter)
+        return session
 
-    def _polite_wait(self) -> None:
+    @property
+    def session(self) -> requests.Session:
+        session = getattr(self._local, "session", None)
+        if session is None:
+            session = self._build_session()
+            self._local.session = session
+        return session
+
+    def _domain_state(self, url: str) -> dict[str, Any]:
+        domain = urlparse(url).netloc.lower()
+        with self._states_lock:
+            state = self._states.get(domain)
+            if state is None:
+                state = {"lock": threading.Lock(), "next": 0.0}
+                self._states[domain] = state
+            return state
+
+    def _throttle(self, url: str) -> None:
+        if self.rate_limit > 0:
+            state = self._domain_state(url)
+            with state["lock"]:
+                now = time.monotonic()
+                wait = state["next"] - now
+                if wait > 0:
+                    time.sleep(wait)
+                state["next"] = time.monotonic() + self.min_interval
+            return
+        # Chế độ tuần tự cũ: delay toàn cục
         if self.delay <= 0:
             return
-        elapsed = time.monotonic() - self._last_request
-        if elapsed < self.delay:
-            time.sleep(self.delay - elapsed)
-        self._last_request = time.monotonic()
+        with self._global_lock:
+            elapsed = time.monotonic() - self._last_request
+            if elapsed < self.delay:
+                time.sleep(self.delay - elapsed)
+            self._last_request = time.monotonic()
+
+    def _cooldown_domain(self, url: str, seconds: float) -> None:
+        if self.rate_limit <= 0:
+            return
+        state = self._domain_state(url)
+        with state["lock"]:
+            state["next"] = max(state["next"], time.monotonic() + max(0.0, seconds))
+
+    # ------------------------------------------------------------------
+    # GET
+    # ------------------------------------------------------------------
 
     def get(
         self,
@@ -109,44 +176,70 @@ class Fetcher:
         extra_headers: dict[str, str] | None = None,
         allow_status: tuple[int, ...] = (200,),
     ) -> FetchResult:
-        self._polite_wait()
         headers: dict[str, str] = {}
         if referer:
             headers["Referer"] = referer
         if extra_headers:
             headers.update(extra_headers)
-        started = time.monotonic()
-        try:
-            resp = self.session.get(
-                url,
-                timeout=self.timeout,
-                headers=headers or None,
-                allow_redirects=True,
+
+        attempts = self.retries + 1
+        last_error: Exception | None = None
+        for attempt in range(attempts):
+            self._throttle(url)
+            started = time.monotonic()
+            try:
+                resp = self.session.get(
+                    url,
+                    timeout=self.timeout,
+                    headers=headers or None,
+                    allow_redirects=True,
+                )
+            except requests.RequestException as exc:
+                last_error = exc
+                if attempt < attempts - 1:
+                    time.sleep(min(2 ** (attempt + 1), 8))
+                    continue
+                raise FetchError(f"GET {url} thất bại: {exc}") from exc
+
+            status = resp.status_code
+            if status in RETRYABLE_STATUS:
+                retry_after = resp.headers.get("Retry-After", "")
+                if retry_after.isdigit():
+                    wait = min(int(retry_after), 30)
+                else:
+                    wait = min(2 ** (attempt + 1), 16)
+                self._cooldown_domain(url, wait)
+                last_error = FetchError(
+                    f"GET {url} trả về HTTP {status} (mong đợi {allow_status})"
+                )
+                if attempt < attempts - 1:
+                    time.sleep(wait)
+                    continue
+                raise last_error
+
+            elapsed_ms = int((time.monotonic() - started) * 1000)
+            if status not in allow_status:
+                raise FetchError(
+                    f"GET {url} trả về HTTP {status} "
+                    f"(mong đợi {allow_status})"
+                )
+
+            if encoding:
+                resp.encoding = encoding
+            elif not resp.encoding or resp.encoding.lower() in {"iso-8859-1", "ascii"}:
+                resp.encoding = "utf-8"
+
+            return FetchResult(
+                url=url,
+                final_url=resp.url,
+                status_code=status,
+                headers={k: v for k, v in resp.headers.items()},
+                content=resp.content,
+                text=resp.text,
+                elapsed_ms=elapsed_ms,
             )
-        except requests.RequestException as exc:
-            raise FetchError(f"GET {url} thất bại: {exc}") from exc
 
-        elapsed_ms = int((time.monotonic() - started) * 1000)
-        if resp.status_code not in allow_status:
-            raise FetchError(
-                f"GET {url} trả về HTTP {resp.status_code} "
-                f"(mong đợi {allow_status})"
-            )
-
-        if encoding:
-            resp.encoding = encoding
-        elif not resp.encoding or resp.encoding.lower() in {"iso-8859-1", "ascii"}:
-            resp.encoding = "utf-8"
-
-        return FetchResult(
-            url=url,
-            final_url=resp.url,
-            status_code=resp.status_code,
-            headers={k: v for k, v in resp.headers.items()},
-            content=resp.content,
-            text=resp.text,
-            elapsed_ms=elapsed_ms,
-        )
+        raise FetchError(f"GET {url} thất bại: {last_error}")
 
     def get_json(self, url: str, *, referer: str | None = None) -> dict[str, Any]:
         result = self.get(url, referer=referer)

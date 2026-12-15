@@ -1,10 +1,10 @@
-"""Bộ cào dữ liệu bài báo VnExpress (raw extraction).
+"""Vietnam News crawler.
 
-Gói này tách riêng 4 việc:
-- fetcher: tải HTML/JSON với retry, lưu thông tin HTTP
-- extractor: bóc toàn bộ metadata + nội dung bài viết
-- comments: lấy bình luận qua API công khai của VnExpress
-- pipeline: ghép các bước và ghi artifact ra đĩa
+Gồm 2 phần:
+- Crawler local (extractor, comments, categories, pipeline, ...) cho trích xuất
+  toàn bộ thông tin thô của bài báo / category.
+- Lakehouse crawler (config, storage, scraper, main) cho container Docker:
+  RSS/backfill/replay -> Kafka + Parquet trên RustFS.
 """
 
-__version__ = "1.0.0"
+__version__ = "2.0.0"
