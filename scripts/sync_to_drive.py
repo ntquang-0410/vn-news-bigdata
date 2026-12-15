@@ -180,8 +180,13 @@ def organize_output(
     lakehouse_dir: Path | None = None,
     checksums: bool = False,
     backend_info: dict[str, Any] | None = None,
+    max_articles: int = 0,
 ) -> dict[str, Any]:
-    """Sắp xếp output vào staging theo cấu trúc chuẩn cho Drive."""
+    """Sắp xếp output vào staging theo cấu trúc chuẩn cho Drive.
+
+    ``max_articles`` > 0 giới hạn số bài mỗi batch để upload/prune xong nhanh,
+    tránh ứ hàng trăm GB trên ổ tạm.
+    """
     output_dir = output_dir.resolve()
     staging_dir = staging_dir.resolve()
     staging_dir.mkdir(parents=True, exist_ok=True)
@@ -208,9 +213,36 @@ def organize_output(
     total_files = 0
     total_bytes = 0
 
+    # Mỗi batch chỉ stage tối đa max_articles bài (cũ nhất trước).
+    # Xoá snapshot staging cũ để không upload lại cả đống tồn đọng.
+    staging_articles_root = staging_dir / "articles"
+    if staging_articles_root.exists():
+        shutil.rmtree(staging_articles_root)
+
+    candidates: list[tuple[float, Path]] = []
+    if output_dir.exists():
+        for item_dir in sorted(output_dir.iterdir()):
+            if not item_dir.is_dir():
+                continue
+            if item_dir.name in {"categories", "logs"} or item_dir.name.startswith((".", "_")):
+                continue
+            manifest_path = item_dir / "manifest.json"
+            if not manifest_path.exists():
+                continue
+            try:
+                candidates.append((manifest_path.stat().st_mtime, item_dir))
+            except OSError:
+                continue
+    candidates.sort(key=lambda pair: pair[0])
+    total_pending_in_output = len(candidates)
+    selected = candidates[: max(1, max_articles)] if max_articles > 0 else candidates
+    selected_names = {item_dir.name for _, item_dir in selected}
+
     # 1. Bài lẻ: output/<article_id>_<slug>/ có manifest.json + article.json
     if output_dir.exists():
         for item_dir in sorted(output_dir.iterdir()):
+            if item_dir.name not in selected_names:
+                continue
             if not item_dir.is_dir():
                 continue
             if item_dir.name in {"categories", "logs"} or item_dir.name.startswith((".", "_")):
@@ -416,6 +448,8 @@ Ghi chú: sau khi upload thành công, bài trong `articles/` có thể bị xo�
         "staging_dir": str(staging_dir),
         "article_count": len(all_articles),
         "pending_article_count": len(articles),
+        "pending_in_output_total": total_pending_in_output,
+        "max_articles_per_sync": max_articles,
         "category_count": len(all_categories),
         "by_source": by_source,
         "lakehouse": lakehouse_meta,
@@ -426,8 +460,10 @@ Ghi chú: sau khi upload thành công, bài trong `articles/` có thể bị xo�
     }
     write_json(catalog_dir / "export_manifest.json", manifest)
     logger.info(
-        "Đã bố cục: %d bài chờ upload (catalog tổng %d), %d category, %d file, %.2f MB -> %s",
+        "Đã bố cục: %d bài chờ upload (còn %d bài trong output; catalog tổng %d), "
+        "%d category, %d file, %.2f MB -> %s",
         len(articles),
+        total_pending_in_output,
         len(all_articles),
         len(all_categories),
         total_files,
@@ -668,6 +704,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Tạo catalog/checksums.sha256 cho toàn bộ staging",
     )
     parser.add_argument(
+        "--max-articles",
+        type=int,
+        default=int(os.getenv("SYNC_MAX_ARTICLES", "500")),
+        help="Số bài tối đa mỗi batch sync; 0 = không giới hạn (mặc định 500)",
+    )
+    parser.add_argument(
         "--keep-local",
         action="store_true",
         help="Không xoá bài local sau khi upload Drive thành công (mặc định: xoá)",
@@ -721,6 +763,7 @@ def main(argv: list[str] | None = None) -> int:
         lakehouse_dir=lakehouse if lakehouse and lakehouse.exists() else None,
         checksums=args.checksums,
         backend_info=backend_info,
+        max_articles=args.max_articles,
     )
 
     if args.organize_only:

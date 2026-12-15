@@ -236,3 +236,15 @@ p = Path(DEFAULT_STAGING_DIR) / "catalog" / "articles_index.json"
 print("catalog:", json.loads(p.read_text())["count"] if p.exists() else 0)
 PY
 ```
+
+### Chu kỳ dọn ổ tạm
+
+- Mỗi lần sync chỉ stage tối đa **`SYNC_MAX_ARTICLES`** bài (mặc định **500**), cũ nhất trước.
+- Upload xong batch đó (`rc=0`) mới chạy prune: xoá bài khỏi staging + `output/`, giải phóng chỗ.
+- Vòng sync chạy mỗi **120 giây**; nếu batch trước chưa xong thì vòng sau bỏ qua (lock), không chồng chéo.
+- Các thư mục gốc `output/categories/`, `output/logs/`, `.drive_staging/catalog/`, `state/` **không bị xoá** — chỉ các thư mục bài báo đã upload thành công bị dọn.
+- Muốn đổi kích thước batch: thêm vào `.env`:
+
+```bash
+SYNC_MAX_ARTICLES=500   # nhỏ hơn => dọn thường xuyên hơn, batch upload ngắn hơn
+```
