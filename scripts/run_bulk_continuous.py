@@ -32,6 +32,7 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from crawler.backpressure import BackpressureGate  # noqa: E402
 from crawler.paths import (  # noqa: E402
     DEFAULT_CATEGORIES_FILE,
     DEFAULT_OUTPUT_DIR,
@@ -391,6 +392,13 @@ def main(argv: list[str] | None = None) -> int:
     if not stop_file.is_absolute():
         stop_file = ROOT / stop_file
 
+    def log_backpressure(line: str) -> None:
+        print(line, flush=True)
+        append_log_line(log_file, line)
+
+    backpressure = BackpressureGate(output_dir, log_fn=log_backpressure)
+    logger.info("Backpressure config: %s", backpressure.config.as_dict())
+
     signal.signal(signal.SIGINT, handle_signal)
     signal.signal(signal.SIGTERM, handle_signal)
 
@@ -430,6 +438,11 @@ def main(argv: list[str] | None = None) -> int:
             logger.info("===== BẮT ĐẦU VÒNG %d (%d category) =====", cycle, len(categories))
             for idx, category in enumerate(categories, start=1):
                 if STOP_REQUESTED or stop_file.exists():
+                    break
+                if not backpressure.wait_until_allowed(
+                    stop_file=stop_file,
+                    stop_requested=lambda: STOP_REQUESTED,
+                ):
                     break
                 logger.info(
                     "[vòng %d - %d/%d] %s | %s",

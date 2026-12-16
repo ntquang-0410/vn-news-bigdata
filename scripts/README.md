@@ -158,7 +158,8 @@ LAKEHOUSE_DATA_DIR=/run/media/<user>/<ten_o>/big_data_processing/data
 Có thể override khi start:
 
 ```bash
-WORKERS=4 RPS=1.0 DRIVE_SYNC_INTERVAL=120 MAX_PAGES=20 CYCLE_SLEEP=1800   ./scripts/start_services.sh
+CRAWL_WORKERS=4 CRAWL_RPS=1.0 DRIVE_SYNC_INTERVAL=120 MAX_PAGES=20 CYCLE_SLEEP=1800 \
+  ./scripts/start_services.sh
 ```
 
 Hoặc chạy riêng vòng sync Drive:
@@ -199,7 +200,7 @@ Không commit `rclone.conf`, `.env`, `client_secret*.json` hay token lên Git.
 python3 crawl_categories.py crawl "https://vnexpress.net/thoi-su" \
   --max-pages 1 --limit-articles 20 --workers 4 --rps 1.0 --download-images
 
-WORKERS=4 RPS=1.0 ./scripts/start_services.sh
+CRAWL_WORKERS=8 CRAWL_RPS=1.5 ./scripts/start_services.sh
 ```
 
 Tăng RPS >= 2.0 dễ bị VnExpress trả 429 và chậm hơn do phải chờ cooldown. Với 4 worker,
@@ -248,3 +249,26 @@ PY
 ```bash
 SYNC_MAX_ARTICLES=500   # nhỏ hơn => dọn thường xuyên hơn, batch upload ngắn hơn
 ```
+
+### Backpressure: tự pause crawler chờ upload
+
+Crawler kiểm tra trước mỗi category và trước mỗi bài viết. Khi **số thư mục bài
+chờ upload trong `output/`** hoặc **dung lượng trống của ổ chứa output** chạm
+ngưỡng, crawler tạm dừng; vòng sync Drive vẫn tiếp tục upload + prune. Crawler
+tự chạy tiếp khi **cả hai** đã về ngưỡng an toàn (hysteresis tránh bật/tắt liên tục):
+
+```bash
+CRAWL_BACKPRESSURE_ENABLED=1        # 0 = tắt hoàn toàn
+CRAWL_PAUSE_PENDING_ARTICLES=10000  # pause khi >= 10.000 bài chờ trong output (0 = tắt)
+CRAWL_RESUME_PENDING_ARTICLES=1000  # chỉ chạy tiếp khi <= 1.000 bài
+CRAWL_PAUSE_FREE_GB=8               # pause khi ổ còn <= 8GB trống (0 = tắt)
+CRAWL_RESUME_FREE_GB=20             # chỉ chạy tiếp khi ổ còn >= 20GB trống
+CRAWL_BACKPRESSURE_POLL_SECONDS=15  # thời gian kiểm tra lại khi đang pause
+```
+
+- Khi đang pause, stop file `.stop_bulk` / Ctrl+C vẫn dừng được trong ~0,5 giây.
+- Trạng thái hiện tại ghi tại `<out>/.backpressure_state.json` và hiển thị trong
+  `./scripts/status_services.sh` (`PAUSED`, số bài chờ, dung lượng trống, lý do).
+- Nếu không đọc được dung lượng thư mục output (Ổ ngoài mất kết nối/read-only),
+  crawler cũng tự pause thay vì ghi lỗi liên tục.
+- Log chuyển trạng thái có tiền tố `[BACKPRESSURE]` trong `logs/bulk_continuous.log`.

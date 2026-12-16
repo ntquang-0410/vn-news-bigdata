@@ -11,6 +11,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any
 
+from .backpressure import BackpressureGate
 from .categories import build_category_tree, discover_articles
 from .fetcher import Fetcher, FetchError
 from .local_state import LocalSeenStore
@@ -120,6 +121,10 @@ def cmd_crawl(args: argparse.Namespace) -> int:
     if stop_file.exists():
         print(f"Tìm thấy stop file {stop_file} — dừng trước khi bắt đầu.")
         return 0
+    backpressure = BackpressureGate(out_root)
+    if not backpressure.wait_until_allowed(stop_file=stop_file):
+        print(f"Tìm thấy stop file {stop_file} — dừng trước khi bắt đầu.")
+        return 0
 
     page_limit = 0 if args.all else args.max_pages
     result = discover_articles(
@@ -181,6 +186,8 @@ def cmd_crawl(args: argparse.Namespace) -> int:
 
     def _run_one(index: int, item: dict) -> tuple[str, int, dict, Any]:
         if stop_file.exists():
+            return "stopped", index, item, None
+        if not backpressure.wait_until_allowed(stop_file=stop_file):
             return "stopped", index, item, None
         with print_lock:
             print(f"[{index}/{len(articles)}] START {item['title'][:60]} | {item['url']}", flush=True)

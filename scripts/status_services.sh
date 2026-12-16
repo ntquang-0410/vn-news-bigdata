@@ -50,6 +50,36 @@ print('last_category:', (d.get('last_category') or {}).get('url'))
 PY
 fi
 echo
+if [ -f "$OUT/.backpressure_state.json" ]; then
+  echo "Backpressure (crawler tự pause khi backlog/ổ đầy):"
+  python3 - "$OUT/.backpressure_state.json" <<'PY'
+import json, sys
+try:
+    d = json.load(open(sys.argv[1], encoding="utf-8"))
+except Exception as exc:
+    print("  Không đọc được state:", exc)
+    raise SystemExit(0)
+status = "PAUSED (chờ upload)" if d.get("paused") else "RUNNING"
+print(
+    f"  {status} | pending={d.get('pending_articles')} bài | "
+    f"free={d.get('free_gb')}GB | reason={d.get('reason')}"
+)
+thr = d.get("thresholds") or {}
+print(
+    "  ngưỡng: pause_pending={} resume_pending={} pause_free={}GB resume_free={}GB | updated={}".format(
+        thr.get("pause_pending_articles"),
+        thr.get("resume_pending_articles"),
+        thr.get("pause_free_gb"),
+        thr.get("resume_free_gb"),
+        d.get("updated_at"),
+    )
+)
+PY
+else
+  echo "Backpressure: chưa có trạng thái (chưa bật hoặc crawler chưa kiểm tra)"
+fi
+
+echo
 echo "Sizes:"
 du -sh "$OUT" "$STAGING" 2>/dev/null || true
 echo
