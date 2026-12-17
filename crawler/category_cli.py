@@ -265,6 +265,9 @@ def cmd_crawl(args: argparse.Namespace) -> int:
                             "article_id": item["article_id"],
                             "url": item["url"],
                             "source": result["site"],
+                            "category_slug": category_info["slug"],
+                            "category_name": category_info["name"],
+                            "category_url": category_info["url"],
                         }
                     )
                 elif status == "error":
