@@ -135,6 +135,28 @@ def _source_from(host_or_name: str, url: str = "") -> str:
     return "unknown"
 
 
+def _category_from_manifest(
+    manifest: dict[str, Any],
+) -> tuple[str, str, str]:
+    """Đọc category đã gán lúc crawl đầu tiên.
+
+    Manifest cũ chưa có trường category -> trả về rỗng để giữ layout legacy
+    ``articles/source=/date=`` (không làm thay đổi các batch cũ đang sync).
+    """
+    category = manifest.get("category")
+    if isinstance(category, dict):
+        slug = str(category.get("slug") or "").strip()
+        name = str(category.get("name") or "").strip()
+        url = str(category.get("url") or "").strip()
+    elif isinstance(category, str):
+        slug, name, url = category.strip(), "", ""
+    else:
+        slug, name, url = "", "", ""
+    if slug:
+        slug = re.sub(r"[^A-Za-z0-9._-]+", "-", slug).strip("-") or "unknown"
+    return slug, name, url
+
+
 def _published_date(manifest: dict[str, Any], article: dict[str, Any]) -> tuple[str, str]:
     candidates: list[Any] = [
         (manifest.get("article") or {}).get("published_at"),
@@ -260,13 +282,24 @@ def organize_output(
                 or (article.get("source") or {}).get("article_id")
                 or item_dir.name.split("_", 1)[0]
             )
-            dest_dir = (
-                staging_dir
-                / "articles"
-                / f"source={source}"
-                / f"date={date_str}"
-                / item_dir.name
-            )
+            category_slug, category_name, category_url = _category_from_manifest(manifest)
+            if category_slug:
+                dest_dir = (
+                    staging_dir
+                    / "articles"
+                    / f"source={source}"
+                    / f"category={category_slug}"
+                    / f"date={date_str}"
+                    / item_dir.name
+                )
+            else:
+                dest_dir = (
+                    staging_dir
+                    / "articles"
+                    / f"source={source}"
+                    / f"date={date_str}"
+                    / item_dir.name
+                )
             files, size_bytes = copy_tree(item_dir, dest_dir)
             total_files += files
             total_bytes += size_bytes
@@ -276,6 +309,9 @@ def organize_output(
                 {
                     "article_id": article_id,
                     "source": source,
+                    "category": category_slug,
+                    "category_name": category_name,
+                    "category_url": category_url,
                     "date": date_str,
                     "title": manifest.get("title")
                     or art_meta.get("title")
@@ -407,9 +443,10 @@ def organize_output(
 Bố cục được tạo tự động lúc {now_iso()} bởi `scripts/sync_to_drive.py`.
 
 ```
-articles/source=<vnexpress|tuoitre|dantri>/date=<YYYY-MM-DD>/<article_id>_<slug>/
+articles/source=<vnexpress|tuoitre|dantri>/category=<category_slug>/date=<YYYY-MM-DD>/<article_id>_<slug>/
     page.html, article.json, metadata.json, article.md, article.txt,
     blocks.json, links.json, images.json, comments.json, manifest.json, images/
+articles/source=<source>/date=<YYYY-MM-DD>/<article_id>_<slug>/   (bài cũ chưa gán category)
 categories/<source>/<category_slug>/
     articles.json (danh sách URL bài viết), bulk_manifest.json (nếu có)
 catalog/

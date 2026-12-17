@@ -31,10 +31,24 @@ class LocalSeenStore:
                     article_id TEXT PRIMARY KEY,
                     url TEXT,
                     source TEXT,
-                    crawled_at TEXT
+                    crawled_at TEXT,
+                    category_slug TEXT,
+                    category_name TEXT,
+                    category_url TEXT
                 )
                 """
             )
+            columns = {
+                str(row[1])
+                for row in self._conn.execute(
+                    "PRAGMA table_info(crawled_articles)"
+                ).fetchall()
+            }
+            for column in ("category_slug", "category_name", "category_url"):
+                if column not in columns:
+                    self._conn.execute(
+                        f"ALTER TABLE crawled_articles ADD COLUMN {column} TEXT"
+                    )
             self._conn.commit()
 
     def seen_ids(self, article_ids: Iterable[str]) -> set[str]:
@@ -58,12 +72,29 @@ class LocalSeenStore:
             article_id = str(record.get("article_id", "") or "")
             if not article_id:
                 continue
+            category = record.get("category")
+            category_dict = category if isinstance(category, dict) else {}
             rows.append(
                 (
                     article_id,
                     str(record.get("url", "") or ""),
                     str(record.get("source", "") or ""),
                     str(record.get("crawled_at", "") or timestamp),
+                    str(
+                        record.get("category_slug", "")
+                        or category_dict.get("slug", "")
+                        or ""
+                    ),
+                    str(
+                        record.get("category_name", "")
+                        or category_dict.get("name", "")
+                        or ""
+                    ),
+                    str(
+                        record.get("category_url", "")
+                        or category_dict.get("url", "")
+                        or ""
+                    ),
                 )
             )
         if not rows:
@@ -71,12 +102,27 @@ class LocalSeenStore:
         with self._lock:
             self._conn.executemany(
                 """
-                INSERT INTO crawled_articles (article_id, url, source, crawled_at)
-                VALUES (?, ?, ?, ?)
+                INSERT INTO crawled_articles (
+                    article_id, url, source, crawled_at,
+                    category_slug, category_name, category_url
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(article_id) DO UPDATE SET
                     url = excluded.url,
                     source = excluded.source,
-                    crawled_at = excluded.crawled_at
+                    crawled_at = excluded.crawled_at,
+                    category_slug = COALESCE(
+                        NULLIF(crawled_articles.category_slug, ''),
+                        excluded.category_slug
+                    ),
+                    category_name = COALESCE(
+                        NULLIF(crawled_articles.category_name, ''),
+                        excluded.category_name
+                    ),
+                    category_url = COALESCE(
+                        NULLIF(crawled_articles.category_url, ''),
+                        excluded.category_url
+                    )
                 """,
                 rows,
             )

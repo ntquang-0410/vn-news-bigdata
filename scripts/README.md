@@ -21,8 +21,9 @@ Kết quả nằm trong `drive_export/`:
 drive_export/
 ├── README.md
 ├── articles/
-│   └── source=<vnexpress|tuoitre|dantri>/date=<YYYY-MM-DD>/<article_id>_<slug>/
-│       └── page.html, article.json, article.md, images/, ...
+│   ├── source=<vnexpress|tuoitre|dantri>/category=<category_slug>/date=<YYYY-MM-DD>/<article_id>_<slug>/
+│   │   └── page.html, article.json, article.md, images/, ...
+│   └── source=<source>/date=<YYYY-MM-DD>/...   # bài cũ chưa gán category (legacy)
 ├── categories/
 │   └── <source>/<category_slug>/articles.json, bulk_manifest.json
 ├── catalog/
@@ -92,6 +93,18 @@ python3 scripts/check_readiness.py
 
 Kiểm tra: Python/thư viện, file nguồn, unit tests, dung lượng/ quyền ghi,
 3 trang chủ, RSS mẫu, sitemap, inventory category, Docker, Kafka, RustFS, Drive.
+
+### Gán category cho bài báo (cào lần đầu)
+
+- Khi crawler cào thành công một bài trong category X, manifest + `article.json` lưu
+  `category: {source, name, slug, url}` và SQLite `crawled_articles` lưu
+  `category_slug/category_name/category_url`.
+- Nếu bài đó xuất hiện lại ở category khác, `--skip-existing` thấy `article_id` đã có
+  trong SQLite state/local manifest nên **bỏ qua, không cào lại**.
+- SQLite giữ category **đầu tiên** (không ghi đè nếu bài được mark lại).
+- Khi sync Drive, bài có category được xếp vào
+  `articles/source=<source>/category=<slug>/date=<date>/<article_dir>/`;
+  bài cũ chưa có category giữ layout cũ `articles/source=/date=/`.
 
 ## 4. Crawl hàng loạt liên tục
 

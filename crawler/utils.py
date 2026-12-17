@@ -47,6 +47,21 @@ def slugify(value: str, max_length: int = 80) -> str:
     return text[:max_length].rstrip("-")
 
 
+def category_slug_from_url(
+    category_url: str | None,
+    category_name: str | None = "",
+    max_length: int = 120,
+) -> str:
+    """Tạo slug category ổn định, ưu tiên path URL để tránh trùng tên con."""
+    path = (urlparse(category_url or "").path or "").strip("/")
+    path = re.sub(r"\.(?:html?|php|aspx)$", "", path, flags=re.IGNORECASE)
+    if path:
+        slug = slugify(path.replace("/", "-"), max_length=max_length)
+        if slug != "untitled":
+            return slug
+    return slugify(category_name or "unknown", max_length=min(max_length, 80))
+
+
 def sha256_text(value: str) -> str:
     return hashlib.sha256(value.encode("utf-8", errors="replace")).hexdigest()
 

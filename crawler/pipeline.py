@@ -29,6 +29,7 @@ def crawl(
     get_comments: bool = True,
     save_images: bool = False,
     max_comment_pages: int = 100,
+    category: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Cào một bài báo và trả về manifest của lần cào."""
     started = time.monotonic()
@@ -49,6 +50,19 @@ def crawl(
         data["source"]["final_url"] = fetch_info["final_url"]
     else:
         data["source"]["fetched_at"] = utc_now_iso()
+
+    category_info: dict[str, Any] | None = None
+    if category:
+        category_info = {
+            "source": str(
+                category.get("source")
+                or data["source"].get("site_name")
+                or ""
+            ),
+            "name": str(category.get("name") or ""),
+            "slug": str(category.get("slug") or ""),
+            "url": str(category.get("url") or ""),
+        }
 
     article_id = data["source"].get("article_id")
     title = data["article"].get("title") or ""
@@ -140,6 +154,8 @@ def crawl(
         **data,
         "comments_summary": comments_summary,
     }
+    if category_info:
+        bundle["category"] = category_info
     write_json(target / "article.json", bundle)
 
     # Metadata thô tách riêng
@@ -201,6 +217,8 @@ def crawl(
             "comments": "comments.json",
         },
     }
+    if category_info:
+        manifest["category"] = category_info
     if save_images:
         manifest["downloaded_images"] = image_report
     write_json(target / "manifest.json", manifest)

@@ -17,7 +17,7 @@ from .fetcher import Fetcher, FetchError
 from .local_state import LocalSeenStore
 from .paths import DEFAULT_CATEGORIES_FILE, DEFAULT_OUTPUT_DIR, DEFAULT_STATE_DB
 from .pipeline import crawl
-from .utils import slugify, utc_now_iso
+from .utils import category_slug_from_url, slugify, utc_now_iso
 
 HOMES = [
     "https://vnexpress.net/",
@@ -136,6 +136,13 @@ def cmd_crawl(args: argparse.Namespace) -> int:
     if args.limit_articles > 0:
         articles = articles[: args.limit_articles]
 
+    category_url = str(result["category"].get("url") or args.url)
+    category_info = {
+        "source": result["site"],
+        "name": str(result["category"].get("name") or ""),
+        "slug": category_slug_from_url(category_url, result["category"].get("name") or ""),
+        "url": category_url,
+    }
     category_dir = out_root / "categories" / (
         f"{result['site']}_{slugify(result['category']['name'], 50)}"
     )
@@ -199,6 +206,7 @@ def cmd_crawl(args: argparse.Namespace) -> int:
                 get_comments=not args.no_comments,
                 save_images=args.download_images,
                 max_comment_pages=args.max_comment_pages,
+                category=category_info,
             )
             with print_lock:
                 print(f"[{index}/{len(articles)}] DONE  {item['article_id']}", flush=True)
@@ -226,6 +234,9 @@ def cmd_crawl(args: argparse.Namespace) -> int:
                         "article_id": item["article_id"],
                         "url": item["url"],
                         "source": result["site"],
+                        "category_slug": category_info["slug"],
+                        "category_name": category_info["name"],
+                        "category_url": category_info["url"],
                     }
                 )
             elif status == "error":
