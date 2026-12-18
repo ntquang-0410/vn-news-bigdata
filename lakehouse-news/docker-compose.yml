@@ -1,0 +1,234 @@
+name: news
+
+services:
+  # LỚP STORAGE: kho file kiểu S3
+  rustfs:
+    image: rustfs/rustfs:1.0.7
+    hostname: rustfs
+    environment:
+      RUSTFS_ACCESS_KEY: ${S3_ACCESS_KEY}
+      RUSTFS_SECRET_KEY: ${S3_SECRET_KEY}
+      RUSTFS_CONSOLE_ENABLE: "true"
+    volumes:
+      - rustfs-data:/data
+    ports:
+      - "127.0.0.1:9000:9000"   # cổng S3
+      - "127.0.0.1:9001:9001"   # trang quản trị
+    healthcheck:
+      test: ["CMD-SHELL", "curl -s -o /dev/null http://127.0.0.1:9000/ || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    mem_limit: 768m
+
+  # Chạy một lần: tạo bucket "lakehouse"
+  rustfs-init:
+    image: rustfs/rustfs:1.0.7
+    entrypoint: ["sh", "/scripts/tao-bucket.sh"]
+    environment:
+      S3_ACCESS_KEY: ${S3_ACCESS_KEY}
+      S3_SECRET_KEY: ${S3_SECRET_KEY}
+      S3_BUCKET: ${S3_BUCKET}
+    volumes:
+      - ./scripts/tao-bucket.sh:/scripts/tao-bucket.sh:ro
+    depends_on:
+      rustfs:
+        condition: service_healthy
+
+  # Chạy một lần: cấp quyền ghi cho volume của Metastore
+  volume-init:
+    image: apache/hive:4.0.1
+    user: root
+    entrypoint: ["sh", "-c", "chown -R 1000:1000 /meta"]
+    volumes:
+      - metastore-data:/meta
+
+  # LỚP METADATA: sổ danh mục bảng dùng chung cho Spark và Trino
+  metastore:
+    image: apache/hive:4.0.1
+    hostname: metastore
+    environment:
+      SERVICE_NAME: metastore
+      SERVICE_OPTS: "-Xmx512m"
+      HADOOP_OPTIONAL_TOOLS: hadoop-aws        # nạp thư viện đọc ghi S3 có sẵn trong image
+      AWS_ACCESS_KEY_ID: ${S3_ACCESS_KEY}
+      AWS_SECRET_ACCESS_KEY: ${S3_SECRET_KEY}
+    volumes:
+      - metastore-data:/opt/hive/metastore-db
+      - ./conf/hive/hive-site.xml:/opt/hive/conf/hive-site.xml:ro
+    depends_on:
+      volume-init:
+        condition: service_completed_successfully
+      rustfs-init:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "bash", "-c", "</dev/tcp/127.0.0.1/9083"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 30s
+    mem_limit: 1g
+
+  # Spark để gõ lệnh tay (thử, xem dữ liệu). Pipeline tự chạy nằm ở dịch vụ "pipeline" bên dưới
+  spark:
+    build: ./spark
+    image: news-spark:4.2.1-delta4.4.1
+    hostname: spark
+    entrypoint: ["tail", "-f", "/dev/null"]
+    environment:
+      AWS_ACCESS_KEY_ID: ${S3_ACCESS_KEY}
+      AWS_SECRET_ACCESS_KEY: ${S3_SECRET_KEY}
+      PYTHONPATH: /opt/lakehouse/jobs
+    volumes:
+      - ./conf/spark/spark-defaults.conf:/opt/spark/conf/spark-defaults.conf:ro
+      - ./jobs:/opt/lakehouse/jobs:ro
+      - ./data:/opt/lakehouse/data
+    ports:
+      - "127.0.0.1:4041:4040"   # trang web Spark khi có job gõ tay đang chạy
+    depends_on:
+      metastore:
+        condition: service_healthy
+    mem_limit: 2500m
+
+  # LỚP API: Trino nhận câu SQL, hỏi Metastore rồi đọc thẳng bảng Delta trên RustFS
+  trino:
+    image: trinodb/trino:484
+    hostname: trino
+    environment:
+      CATALOG_MANAGEMENT: static
+      S3_ACCESS_KEY: ${S3_ACCESS_KEY}
+      S3_SECRET_KEY: ${S3_SECRET_KEY}
+    volumes:
+      - ./conf/trino/catalog:/etc/trino/catalog:ro
+    ports:
+      - "127.0.0.1:8081:8080"   # trang web Trino, cổng JDBC cho DBeaver (8080 hay bị Windows giữ)
+    depends_on:
+      metastore:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-sf", "http://127.0.0.1:8080/v1/info/state"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 20s
+    mem_limit: 1536m
+
+  # LỚP INGESTION: hàng đợi bài báo (một máy, chế độ KRaft không cần ZooKeeper)
+  kafka:
+    image: apache/kafka:4.4.0
+    hostname: kafka
+    environment:
+      CLUSTER_ID: DLqnS2TITyOebsxGm-S7aw
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093,MAYNGOAI://:9094
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092,MAYNGOAI://localhost:9094
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,CONTROLLER:PLAINTEXT,MAYNGOAI:PLAINTEXT
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_NUM_PARTITIONS: 3
+      KAFKA_MESSAGE_MAX_BYTES: 8388608       # 8 MB, đủ cho trang HTML lớn
+      KAFKA_LOG_RETENTION_HOURS: 168         # giữ tin 7 ngày
+      KAFKA_LOG_DIRS: /var/lib/kafka/data
+      KAFKA_HEAP_OPTS: "-Xmx512m -Xms512m"
+    volumes:
+      - kafka-data:/var/lib/kafka/data
+    ports:
+      - "127.0.0.1:9094:9094"   # cho chương trình chạy ngoài Docker gửi tin
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --list >/dev/null 2>&1"]
+      interval: 10s
+      timeout: 10s
+      retries: 30
+      start_period: 15s
+    mem_limit: 1g
+
+  # Chương trình crawl / phát lại. Không tự chạy, gọi bằng: docker compose run --rm crawler ...
+  crawler:
+    build: ./crawler
+    image: news-crawler:1
+    profiles: ["cong-cu"]
+    environment:
+      TZ: Asia/Ho_Chi_Minh
+    volumes:
+      - ./data/raw:/data/raw
+      - ${THU_MUC_QUANG:-./data/quang}:/data/quang:ro   # kho bài của Quang (chỉ đọc)
+    depends_on:
+      kafka:
+        condition: service_healthy
+
+  # XỬ LÝ TỰ CHẠY: Kafka -> Bronze mỗi 30 giây; Bronze -> Silver -> Gold mỗi 2 phút
+  pipeline:
+    image: news-spark:4.2.1-delta4.4.1
+    hostname: pipeline
+    # Bộ nhớ chính 1,5 GB; giới hạn thêm phần ngoài (bộ đệm, mã đã dịch, thông tin lớp) để cả
+    # chương trình nằm gọn dưới mức 3 GB của container
+    command: ["/opt/spark/bin/spark-submit", "--driver-memory", "1500m",
+              "--driver-java-options", "-XX:MaxDirectMemorySize=512m -XX:ReservedCodeCacheSize=128m -XX:MaxMetaspaceSize=384m",
+              "/opt/lakehouse/jobs/pipeline.py"]
+    environment:
+      AWS_ACCESS_KEY_ID: ${S3_ACCESS_KEY}
+      AWS_SECRET_ACCESS_KEY: ${S3_SECRET_KEY}
+      PYTHONPATH: /opt/lakehouse/jobs
+      TZ: Asia/Ho_Chi_Minh        # giờ trong nhật ký
+    volumes:
+      - ./conf/spark/spark-defaults.conf:/opt/spark/conf/spark-defaults.conf:ro
+      - ./jobs:/opt/lakehouse/jobs:ro
+    ports:
+      - "127.0.0.1:4040:4040"   # trang web Spark của pipeline (tab Structured Streaming)
+    depends_on:
+      kafka:
+        condition: service_healthy
+      metastore:
+        condition: service_healthy
+    restart: unless-stopped     # lỗi thì tự bật lại, chạy tiếp từ checkpoint
+    mem_limit: 3g
+
+  # Tự đọc RSS mỗi 15 phút, gửi bài mới vào Kafka và lưu file. Bật khi cần:
+  #   docker compose --profile thu-thap up -d
+  crawler-rss:
+    image: news-crawler:1
+    profiles: ["thu-thap"]
+    command: ["rss", "--kafka", "kafka:9092", "--lap", "15", "--toi-da", "50"]
+    environment:
+      TZ: Asia/Ho_Chi_Minh
+    volumes:
+      - ./data/raw:/data/raw
+    depends_on:
+      kafka:
+        condition: service_healthy
+    restart: unless-stopped
+
+  # LỚP CONSUMPTION: biểu đồ, hỏi Lakehouse qua Trino
+  superset:
+    build: ./superset
+    image: news-superset:6.1.0-trino
+    hostname: superset
+    environment:
+      SUPERSET_SECRET_KEY: ${SUPERSET_SECRET_KEY}
+      SUPERSET_ADMIN_PASSWORD: ${SUPERSET_ADMIN_PASSWORD}
+      SERVER_THREADS_AMOUNT: 8
+    volumes:
+      - superset-data:/app/superset_home
+    ports:
+      - "127.0.0.1:8088:8088"
+    depends_on:
+      trino:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-sf", "http://127.0.0.1:8088/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 60s
+    mem_limit: 1g
+
+volumes:
+  rustfs-data:
+  metastore-data:
+  kafka-data:
+  superset-data:

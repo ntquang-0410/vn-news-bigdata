@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<configuration>
+  <!-- Sổ danh mục lưu bằng Derby trong volume, tắt container không mất -->
+  <property>
+    <name>javax.jdo.option.ConnectionURL</name>
+    <value>jdbc:derby:;databaseName=/opt/hive/metastore-db/metastore_db;create=true</value>
+  </property>
+  <property>
+    <name>javax.jdo.option.ConnectionDriverName</name>
+    <value>org.apache.derby.jdbc.EmbeddedDriver</value>
+  </property>
+  <property>
+    <name>metastore.metastore.event.db.notification.api.auth</name>
+    <value>false</value>
+  </property>
+  <!-- Bảng mới mặc định nằm trên RustFS -->
+  <property>
+    <name>metastore.warehouse.dir</name>
+    <value>s3a://lakehouse/warehouse</value>
+  </property>
+  <property>
+    <name>hive.metastore.warehouse.dir</name>
+    <value>s3a://lakehouse/warehouse</value>
+  </property>
+  <!-- Kết nối RustFS; khóa lấy từ biến môi trường AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY -->
+  <property><name>fs.s3a.endpoint</name><value>http://rustfs:9000</value></property>
+  <property><name>fs.s3a.endpoint.region</name><value>us-east-1</value></property>
+  <property><name>fs.s3a.path.style.access</name><value>true</value></property>
+  <property><name>fs.s3a.connection.ssl.enabled</name><value>false</value></property>
+  <!-- Cho Spark tạo lại bảng Delta (CREATE OR REPLACE) với kiểu cột khác.
+       Bảng Delta tự giữ cấu trúc trong _delta_log, Metastore chỉ cần ghi theo. -->
+  <property>
+    <name>metastore.disallow.incompatible.col.type.changes</name>
+    <value>false</value>
+  </property>
+</configuration>

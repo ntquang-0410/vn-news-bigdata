@@ -1,0 +1,9 @@
+# Ép xuống dòng LF cho file chạy trong container Linux, tránh lỗi khi tải về trên Windows
+* text=auto
+*.sh text eol=lf
+*.py text eol=lf
+Dockerfile text eol=lf
+*.conf text eol=lf
+*.xml text eol=lf
+*.properties text eol=lf
+*.yml text eol=lf
