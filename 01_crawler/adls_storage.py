@@ -19,7 +19,6 @@ from .config import (
     ADLS_CONNECTION_STRING,
     ADLS_FILESYSTEM,
     ADLS_LOCAL_ROOT,
-    S3_BACKFILL_PREFIX,
     STORAGE_BACKEND,
 )
 
@@ -138,33 +137,9 @@ class ADLSStorage:
         return f"adls:{self.filesystem}@{self.account_name}"
 
 
-class LegacyS3StorageAdapter:
-    """Tương thích ngược với S3-compatible RustFS/MinIO (boto3)."""
-
-    def __init__(self) -> None:
-        from .storage import S3Storage
-
-        self.impl = S3Storage()
-        self.impl.ensure_bucket()
-
-    def upload_file(self, local_path: str | Path, key: str) -> str:
-        return self.impl.upload_file(local_path, key)
-
-    def download_file(self, key: str, local_path: str | Path) -> Path:
-        return self.impl.download_file(key, local_path)
-
-    def list_keys(self, prefix: str) -> list[str]:
-        return self.impl.list_keys(prefix)
-
-    def describe(self) -> str:
-        return f"s3:{self.impl.bucket}@{self.impl.endpoint}"
-
-
 def create_lake_storage(backend: str | None = None) -> Any:
     """Tạo storage theo ``STORAGE_BACKEND``: auto|adls|local|s3."""
     choice = (backend or STORAGE_BACKEND or "auto").strip().lower()
-    if choice == "s3":
-        return LegacyS3StorageAdapter()
     if choice == "local":
         return LocalLakeStorage()
     if choice == "adls":
@@ -185,6 +160,4 @@ def create_lake_storage(backend: str | None = None) -> Any:
 
 
 def backfill_prefix_for(storage: Any) -> str:
-    if isinstance(storage, LocalLakeStorage) or isinstance(storage, ADLSStorage):
-        return ADLS_BACKFILL_PREFIX
-    return S3_BACKFILL_PREFIX
+    return ADLS_BACKFILL_PREFIX

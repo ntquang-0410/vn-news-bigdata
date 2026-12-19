@@ -6,6 +6,7 @@ services:
     ports:
       - "9092:29092"
     environment:
+      KAFKA_HEAP_OPTS: "-Xmx512m -Xms256m"
       KAFKA_NODE_ID: 1
       KAFKA_PROCESS_ROLES: broker,controller
       KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093,PLAINTEXT_HOST://:29092
@@ -34,7 +35,7 @@ services:
       start_period: 20s
 
   kafka-ui:
-    image: provectuslabs/kafka-ui:latest
+    image: provectuslabs/kafka-ui:v0.7.2
     container_name: lakehouse_kafka_ui
     profiles: ["ui"]
     depends_on:
@@ -49,7 +50,7 @@ services:
       DYNAMIC_CONFIG_ENABLED: "true"
 
   crawler:
-    build: ./crawler
+    build: ./01_crawler
     container_name: lakehouse_crawler
     depends_on:
       kafka:
@@ -57,21 +58,44 @@ services:
     environment:
       KAFKA_BROKER: kafka:9092
       KAFKA_TOPIC: vn_news_raw
-      STORAGE_BACKEND: auto
-      ADLS_FILESYSTEM: lakehouse
+      STORAGE_BACKEND: ${STORAGE_BACKEND:-auto}
+      AZURE_STORAGE_ACCOUNT: ${AZURE_STORAGE_ACCOUNT:-}
+      AZURE_STORAGE_CONTAINER: ${AZURE_STORAGE_CONTAINER:-lakehouse}
+      AZURE_STORAGE_KEY: ${AZURE_STORAGE_KEY:-}
+      ADLS_CONNECTION_STRING: ${ADLS_CONNECTION_STRING:-}
       ADLS_BACKFILL_PREFIX: bronze/backfill
       ADLS_LIVE_RAW_PREFIX: bronze/live_raw
       ADLS_LOCAL_ROOT: /workspace/lakehouse_local
       BACKFILL_INPUT_DIR: /data/VN_News
       STATE_DB_PATH: /workspace/state/seen_urls.db
       BACKFILL_CACHE_DIR: /workspace/backfill_cache
-      ADLS_CONNECTION_STRING: ${ADLS_CONNECTION_STRING:-}
-      ADLS_ACCOUNT_NAME: ${ADLS_ACCOUNT_NAME:-}
-      ADLS_ACCOUNT_KEY: ${ADLS_ACCOUNT_KEY:-}
+      PACKER_BATCH_SIZE: 1000
     volumes:
       - crawler_workspace:/workspace
       - ${VN_NEWS_ARCHIVE_DIR:-./data/VN_News}:/data/VN_News:ro
-    command: ["python", "-m", "crawler.main", "--mode", "rss"]
+    command: ["python", "main.py", "--mode", "rss"]
+    restart: unless-stopped
+
+  spark:
+    image: apache/spark:4.2.1-python3
+    container_name: lakehouse_spark
+    depends_on:
+      kafka:
+        condition: service_healthy
+    environment:
+      KAFKA_BROKER: kafka:9092
+      KAFKA_TOPIC: vn_news_raw
+      AZURE_STORAGE_ACCOUNT: ${AZURE_STORAGE_ACCOUNT:-}
+      AZURE_STORAGE_CONTAINER: ${AZURE_STORAGE_CONTAINER:-lakehouse}
+      AZURE_STORAGE_KEY: ${AZURE_STORAGE_KEY:-}
+      QDRANT_URL: ${QDRANT_URL:-}
+      QDRANT_API_KEY: ${QDRANT_API_KEY:-}
+      QDRANT_COLLECTION: vn_news
+    entrypoint: ["/bin/bash"]
+    command: ["-c", "sleep infinity"]
+    volumes:
+      - ./02_spark_lakehouse:/opt/spark/work-dir
+      - crawler_workspace:/workspace
     restart: unless-stopped
 
 volumes:

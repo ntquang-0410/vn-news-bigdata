@@ -248,25 +248,33 @@ def compact_from_parts(
         "source": src,
         "url": url,
         "canonical_url": str(canonical_url or src_meta.get("canonical") or url),
-        "category": cat,
-        "title": str(art.get("title") or ""),
-        "sapo": str(art.get("sapo") or ""),
-        "published_at": _iso_value(art.get("published_at")),
-        "published_date": _iso_value(art.get("published_at"))[:10],
-        "modified_at": _iso_value(art.get("modified_at")),
-        "crawled_at": crawled_at or utc_now_iso(),
-        "authors": art.get("authors") or [],
-        "tags": art.get("tags") or [],
-        "keywords": str(art.get("keywords") or ""),
-        "section": art.get("section") or [],
-        "text": str(art.get("text") or ""),
-        "markdown": str(art.get("markdown") or ""),
-        "stats": art.get("stats") or {},
-        "thumbnail_url": thumbnail,
-        "images": images,
-        "comments_summary": summary,
-        "comments": compact_comments(comments),
         "ingest_mode": mode,
+        "crawled_at": crawled_at or utc_now_iso(),
+        "category": {"slug": cat["slug"], "name": cat["name"]},
+        "article": {
+            "title": str(art.get("title") or ""),
+            "sapo": str(art.get("sapo") or ""),
+            "text": str(art.get("text") or ""),
+            "authors": art.get("authors") or [],
+            "published_at_iso": _iso_value(art.get("published_at")),
+            "tags": art.get("tags") or [],
+            "stats": art.get("stats") or {},
+            "primary_image_urls": (
+                art.get("primary_image_urls")
+                or ([images[0]["src"]] if images else [])
+            ),
+            "images": images,
+            "blocks": [
+                {
+                    "type": str(block.get("type") or ""),
+                    "text": str(block.get("text") or ""),
+                }
+                for block in (art.get("blocks") or [])
+                if isinstance(block, dict)
+            ],
+        },
+        "comments_summary": summary,
+        "comments_normalized": compact_comments(comments),
     }
     return payload
 
@@ -313,11 +321,10 @@ def compact_from_legacy_record(record: dict[str, Any]) -> dict[str, Any]:
         crawled_at=str(record.get("crawled_at") or "") or None,
     )
     # fallback nếu extract_page không lấy được title/published_at
-    if not payload["title"] and record.get("title"):
-        payload["title"] = str(record["title"])
-    if not payload["published_at"] and record.get("published_at_raw"):
-        payload["published_at"] = str(record["published_at_raw"])
-        payload["published_date"] = payload["published_at"][:10]
+    if not payload["article"]["title"] and record.get("title"):
+        payload["article"]["title"] = str(record["title"])
+    if not payload["article"]["published_at_iso"] and record.get("published_at_raw"):
+        payload["article"]["published_at_iso"] = str(record["published_at_raw"])
     src_id = str(record.get("source_article_id") or "")
     if src_id:
         payload["source_article_id"] = src_id
@@ -339,45 +346,29 @@ def compact_from_archive_dir(
 ) -> dict[str, Any] | None:
     """Đọc 1 folder bài đã crawl (USB/Drive) -> payload compact, không cần mạng."""
     d = Path(article_dir)
-    manifest = _read_json(d / "manifest.json") or {}
+    # AGENTS.md 5.2: Packer chỉ đọc article.json, comments.json, page.html
     bundle = _read_json(d / "article.json") or {}
     comments = _read_json(d / "comments.json") or {}
-    images_file = _read_json(d / "images.json")
 
-    url = str(manifest.get("url") or (bundle.get("source") or {}).get("url") or "")
+    url = str((bundle.get("source") or {}).get("url") or "")
     if not url:
         return None
     source_meta = bundle.get("source") if isinstance(bundle.get("source"), dict) else {}
-    source = str(source_meta.get("site_name") or manifest.get("source") or "")
+    source = str(source_meta.get("site_name") or "")
     if not source:
         source = source_from_url(url)
     aid = str(
-        manifest.get("article_id")
-        or source_meta.get("article_id")
+        source_meta.get("article_id")
         or d.name.split("_", 1)[0]
         or source_article_id_from_url(source or source_from_url(url), url)
     )
     article = bundle.get("article") if isinstance(bundle.get("article"), dict) else {}
-    if images_file and not article.get("images"):
-        article = dict(article)
-        article["images"] = images_file
-    category = (
-        bundle.get("category")
-        or manifest.get("category")
-        or None
-    )
+    category = bundle.get("category")
     if not category:
         category = _category_from_section(article, source)
     if not comments and isinstance(bundle.get("comments_summary"), dict):
         comments = {"comments_summary": bundle["comments_summary"]}
-    curated_fallback = manifest.get("comments")
-    if isinstance(curated_fallback, dict) and not comments:
-        comments = {"comments_summary": curated_fallback}
-    crawled_at = (
-        manifest.get("crawled_at")
-        or (bundle.get("crawl") or {}).get("crawled_at")
-        or None
-    )
+    crawled_at = (bundle.get("crawl") or {}).get("crawled_at") or None
     return compact_from_parts(
         url=url,
         source=source,

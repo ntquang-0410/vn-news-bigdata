@@ -75,11 +75,15 @@ S3_BUCKET = _env("S3_BUCKET", "lakehouse")
 S3_REGION = _env("S3_REGION", "us-east-1")
 
 # Layer 1/2 lakehouse storage: Azure ADLS Gen2 (mặc định), local mirror hoặc S3 legacy
-STORAGE_BACKEND = _env("STORAGE_BACKEND", "auto")  # auto | adls | local | s3
-ADLS_ACCOUNT_NAME = _env("ADLS_ACCOUNT_NAME", "")
-ADLS_ACCOUNT_KEY = _env("ADLS_ACCOUNT_KEY", "")
+STORAGE_BACKEND = _env("STORAGE_BACKEND", "auto")  # auto | adls | local
+ADLS_ACCOUNT_NAME = _env(
+    "AZURE_STORAGE_ACCOUNT", _env("ADLS_ACCOUNT_NAME", "")
+)
+ADLS_ACCOUNT_KEY = _env("AZURE_STORAGE_KEY", _env("ADLS_ACCOUNT_KEY", ""))
 ADLS_CONNECTION_STRING = _env("ADLS_CONNECTION_STRING", "")
-ADLS_FILESYSTEM = _env("ADLS_FILESYSTEM", "lakehouse")
+ADLS_FILESYSTEM = _env(
+    "AZURE_STORAGE_CONTAINER", _env("ADLS_FILESYSTEM", "lakehouse")
+)
 ADLS_BACKFILL_PREFIX = _env("ADLS_BACKFILL_PREFIX", "bronze/backfill")
 ADLS_LIVE_RAW_PREFIX = _env("ADLS_LIVE_RAW_PREFIX", "bronze/live_raw")
 ADLS_LOCAL_ROOT = _env("ADLS_LOCAL_ROOT", "/workspace/lakehouse_local")
@@ -87,6 +91,12 @@ BACKFILL_INPUT_DIR = _env("BACKFILL_INPUT_DIR", "/data/VN_News")
 PACKER_BATCH_SIZE_DEFAULT = _env_int("PACKER_BATCH_SIZE", 1000)
 MAX_COMPACT_COMMENTS = _env_int("MAX_COMPACT_COMMENTS", 200)
 COMPACT_SCHEMA_VERSION = _env_int("COMPACT_SCHEMA_VERSION", 1)
+
+# Layer 4/5 (dùng ở các lớp sau, đọc từ .env)
+QDRANT_URL = _env("QDRANT_URL", "")
+QDRANT_API_KEY = _env("QDRANT_API_KEY", "")
+QDRANT_COLLECTION = _env("QDRANT_COLLECTION", "vn_news")
+GEMINI_API_KEY = _env("GEMINI_API_KEY", "")
 
 STATE_DB_PATH = _env("STATE_DB_PATH", "/workspace/state/seen_urls.db")
 BACKFILL_CACHE_DIR = _env("BACKFILL_CACHE_DIR", "/workspace/backfill_cache")

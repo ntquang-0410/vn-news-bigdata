@@ -366,15 +366,14 @@ Mỗi block giữ cả `text` đã chuẩn hoá và `html` gốc để không m�
 Repo được tổ chức theo 5 lớp của kiến trúc đích:
 
 ```text
-layer1_ingestion/       # Crawler & Packer 4 mode + Kafka 4.4.0 local
-├── crawler/            # package implementation (main/storage/compact/packer/adls...)
-└── kafka/              # docker-compose Kafka KRaft + Kafka UI
-layer2_storage/spark/   # (đang xây dựng) Spark 4.2.1 + Delta trên ADLS Gen2
-layer3_metadata/        # (đang xây dựng) _delta_log + Synapse SQL Catalog
-layer4_api/             # (đang xây dựng) Synapse Serverless SQL + Qdrant Cloud
-layer5_consumption/     # (đang xây dựng) Power BI, Synapse Studio, Streamlit RAG
-scripts/                # legacy: collector USB/Drive + sync + vận hành dịch vụ
-crawler/                # shim tương thích trỏ về layer1_ingestion/crawler
+01_crawler/                # [TV1 - Lớp 1 Ingestion] Crawler & Packer 4 mode + Kafka
+02_spark_lakehouse/        # [TV2 - Lớp 2 & 3] Spark ELT, Delta, embedding Qdrant
+03_synapse_sql/            # [TV2 & TV3 - Lớp 3 & 4] Synapse SQL Catalog/Views
+04_consumption/            # [TV3 - Lớp 5] Power BI & Streamlit RAG
+docs_and_sample_data/      # Báo cáo & dataset mẫu
+docker-compose.yml         # 3 container cốt lõi (crawler, kafka, spark) + profile ui
+scripts/                   # legacy: collector USB/Drive + sync + vận hành dịch vụ
+crawler/                   # shim tương thích trỏ về 01_crawler
 ```
 
 Cây code crawler chi tiết:
@@ -382,7 +381,7 @@ Cây code crawler chi tiết:
 ```
 run.py                  # entry point cào bài lẻ
 crawl_categories.py     # entry point tree/list/crawl theo category
-layer1_ingestion/crawler/
+01_crawler/
 ├── cli.py              # argparse, in tóm tắt, xử lý nhiều URL
 ├── category_cli.py     # CLI tree / list / crawl hàng loạt
 ├── categories.py       # cây category, phân trang, phát hiện URL bài
@@ -448,7 +447,7 @@ Công cụ phục vụ học tập/nghiên cứu và trích xuất dữ liệu c
 
 ## 8. Thêm site mới
 
-Chỉ cần thêm một `SiteConfig` trong `layer1_ingestion/crawler/sites.py`:
+Chỉ cần thêm một `SiteConfig` trong `01_crawler/sites.py`:
 
 ```python
 NEWSITE = SiteConfig(
@@ -481,14 +480,14 @@ python3 -m unittest discover -s tests -v
 
 ## 10. Lakehouse Layer 1 — Crawler & Packer (4 mode) + Kafka Local
 
-Container Lớp 1 nằm trong [`layer1_ingestion/README.md`](layer1_ingestion/README.md)
+Container Lớp 1 nằm trong [`01_crawler/README.md`](01_crawler/README.md)
 với 4 mode `single`, `rss`, `backfill` (Packer archive USB → Parquet 1.000 bài/file),
 `replay`; gửi JSON compact ~20KB gzip vào Kafka local và upload Parquet lên
 Azure ADLS Gen2 `bronze/backfill/` (hoặc local mirror khi chưa cấu hình Azure).
 
-Các file chính: `layer1_ingestion/crawler/main.py`, `compact.py`, `packer.py`,
+Các file chính: `01_crawler/main.py`, `compact.py`, `packer.py`,
 `adls_storage.py`, `storage.py`, `scraper.py`, `Dockerfile`, `requirements.txt`;
-Kafka local: `layer1_ingestion/kafka/docker-compose.yml`.
+Docker compose Lớp 1: `docker-compose.yml` (root repo), package crawler: `01_crawler/`.
 
 ## 11. Bố cục output, Drive & crawl liên tục
 

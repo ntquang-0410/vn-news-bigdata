@@ -17,7 +17,8 @@ COPY requirements.txt /app/crawler/requirements.txt
 RUN pip install --no-cache-dir -r /app/crawler/requirements.txt
 
 COPY . /app/crawler
-
-RUN mkdir -p /workspace/state /workspace/backfill_cache /workspace/lakehouse_local /data
+# Cho phép `docker exec ... python main.py ...` đúng như AGENTS.md
+RUN printf 'from crawler.main import main\nraise SystemExit(main())\n' > /app/main.py \
+    && mkdir -p /workspace/state /workspace/backfill_cache /workspace/lakehouse_local /data
 
 CMD ["python", "-m", "crawler.main"]

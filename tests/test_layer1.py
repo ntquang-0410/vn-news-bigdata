@@ -160,10 +160,10 @@ class CompactPayloadTest(unittest.TestCase):
         self.assertEqual(payload["ingest_mode"], "single")
         self.assertNotIn("raw_html", payload)
         self.assertEqual(payload["category"]["slug"], "cong-nghe")
-        self.assertTrue(payload["images"])
-        self.assertEqual(payload["images"][0]["credit"], "REUTERS")
+        self.assertTrue(payload["article"]["images"])
+        self.assertEqual(payload["article"]["images"][0]["credit"], "REUTERS")
         self.assertEqual(payload["comments_summary"]["total"], 1)
-        self.assertEqual(len(payload["comments"]), 1)
+        self.assertEqual(len(payload["comments_normalized"]), 1)
         self.assertLess(len(json.dumps(payload, ensure_ascii=False).encode()), 20000)
 
     def test_compact_from_archive_dir(self) -> None:
@@ -174,9 +174,14 @@ class CompactPayloadTest(unittest.TestCase):
             assert payload is not None
             self.assertEqual(payload["global_article_id"], "vnexpress_5155001")
             self.assertEqual(payload["category"]["slug"], "thoi-su")
-            self.assertEqual(payload["title"], "Tiêu đề 5155001")
-            self.assertEqual(payload["images"][0]["src"], "https://cdn.example/5155001.jpg")
-            self.assertEqual(payload["comments"][0]["content"], "Bình luận hay")
+            self.assertEqual(payload["article"]["title"], "Tiêu đề 5155001")
+            self.assertEqual(
+                payload["article"]["images"][0]["src"],
+                "https://cdn.example/5155001.jpg",
+            )
+            self.assertEqual(
+                payload["comments_normalized"][0]["content"], "Bình luận hay"
+            )
             self.assertEqual(payload["ingest_mode"], "backfill")
             self.assertNotIn("raw_html", payload)
 
@@ -200,7 +205,8 @@ class PackerStorageTest(unittest.TestCase):
             self.assertEqual(len(batches), 2)
             self.assertEqual([b["count"] for b in batches], [2, 1])
             self.assertEqual(
-                batches[0]["key"], "bronze/backfill/batch_20261219_000000_0001.parquet"
+                batches[0]["key"],
+                "bronze/backfill/source=vnexpress/batch_20261219_000000_0001.parquet",
             )
             table = pq.read_table(batches[0]["local_path"])
             self.assertEqual(table.column_names, list(PACKER_PARQUET_FIELDS))

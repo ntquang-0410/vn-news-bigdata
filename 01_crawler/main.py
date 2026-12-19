@@ -366,8 +366,8 @@ async def run_single(args: argparse.Namespace) -> int:
             payload.get("global_article_id"),
             len(raw) / 1024,
             len(gz) / 1024,
-            len(payload.get("images") or []),
-            len(payload.get("comments") or []),
+            len((payload.get("article") or {}).get("images") or []),
+            len(payload.get("comments_normalized") or []),
         )
         if args.dry_run:
             print(json.dumps(payload, ensure_ascii=False, indent=2))
@@ -811,9 +811,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     parser.add_argument(
         "--storage-backend",
-        choices=("auto", "adls", "local", "s3"),
-        default=STORAGE_BACKEND,
-        help="Backend storage cho backfill/replay: auto|adls|local|s3",
+        choices=("auto", "adls", "local"),
+        default=STORAGE_BACKEND if STORAGE_BACKEND in {"auto", "adls", "local"} else "auto",
+        help="Backend storage cho backfill/replay: auto|adls|local",
     )
     parser.add_argument(
         "--dry-run",

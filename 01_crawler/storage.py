@@ -162,13 +162,19 @@ class SeenStore:
             )
             if not article_id:
                 continue
+            article_obj = record.get("article")
+            title = str(
+                record.get("title")
+                or (article_obj.get("title") if isinstance(article_obj, dict) else "")
+                or ""
+            )[:1000]
             rows.append(
                 (
                     article_id,
                     str(record.get("url", "")),
                     str(record.get("source", "")),
                     str(record.get("ingest_mode", "")),
-                    str(record.get("title", ""))[:1000],
+                    title,
                     status,
                     timestamp,
                     timestamp,

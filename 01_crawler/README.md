@@ -6,22 +6,22 @@
 ## Cấu trúc
 
 ```text
-layer1_ingestion/
-├── crawler/              # Container Python Crawler & Packer (4 mode)
-│   ├── main.py           # single | rss | backfill (Packer) | replay
-│   ├── compact.py        # JSON compact ~20KB, global_article_id
-│   ├── packer.py         # archive USB/Drive -> Parquet 1.000 bài/file
-│   ├── adls_storage.py   # ADLS Gen2 (azure-storage-file-datalake) + local/S3 fallback
-│   ├── storage.py        # SeenStore SQLite, Kafka producer, legacy S3
-│   ├── scraper.py        # RSS/Sitemap/Category async fetch
-│   ├── extractor.py      # parse HTML -> article/images/tags/...
-│   └── Dockerfile
-└── docker-compose.yml    # Kafka 4.4.0 KRaft (:9092) + crawler + Kafka UI (:8080, profile ui)
+01_crawler/
+├── main.py               # single | rss | backfill (Packer) | replay
+├── compact.py            # JSON compact ~20KB, global_article_id
+├── packer.py             # archive USB/Drive -> Parquet 1.000 bài/file
+├── adls_storage.py       # Azure ADLS Gen2 + local mirror
+├── storage.py            # SeenStore SQLite, Kafka producer
+├── scraper.py            # RSS/Sitemap/Category async fetch
+├── extractor.py          # parse HTML -> article/images/tags/...
+├── Dockerfile
+├── requirements.txt
+└── README.md
 ```
 
-Phần local archive/Drive collector cũ (`scripts/`, `run.py`, `crawl_categories.py`)
-được giữ nguyên để vận hành kho USB/Drive; package `crawler/` ở root chỉ là shim
-tương thích trỏ về `layer1_ingestion/crawler/`.
+Docker compose Lớp 1 nằm ở `docker-compose.yml` gốc repo; phần local archive/Drive
+collector cũ (`scripts/`, `run.py`, `crawl_categories.py`) được giữ nguyên để vận hành
+kho USB/Drive; package `crawler/` ở root chỉ là shim tương thích trỏ về `01_crawler/`.
 
 ## 4 chế độ của Crawler & Packer
 
@@ -29,7 +29,7 @@ tương thích trỏ về `layer1_ingestion/crawler/`.
 # 1. Cào nóng 1 link bất kỳ (RAM-only, không ghi USB) -> Kafka
 python -m crawler.main --mode single --url "https://vnexpress.net/..."
 # hoặc chạy từ root repo:
-PYTHONPATH=layer1_ingestion python3 -m crawler.main --mode single --url "..."
+PYTHONPATH=01_crawler python3 -m crawler.main --mode single --url "..."
 
 # 2. RSS live -> JSON compact ~20KB gzip -> Kafka
 python -m crawler.main --mode rss --interval 60 --once
@@ -50,21 +50,28 @@ Mỗi record live/replay có:
   "source_article_id": "5147912",
   "source": "vnexpress",
   "category": {"source": "vnexpress", "name": "Thời sự", "slug": "thoi-su", "url": "..."},
-  "title": "...",
-  "sapo": "...",
-  "published_at": "...",
-  "thumbnail_url": "...",
-  "images": [{"src": "...", "caption": "...", "credit": "..."}],
+  "article": {
+    "title": "...",
+    "sapo": "...",
+    "text": "...",
+    "authors": ["..."],
+    "published_at_iso": "...",
+    "tags": ["..."],
+    "stats": {"words": 592, "images": 2},
+    "primary_image_urls": ["..."],
+    "images": [{"src": "...", "caption": "...", "credit": "..."}],
+    "blocks": [{"type": "paragraph", "text": "..."}]
+  },
   "comments_summary": {"total": 10, "reply_total": 2},
-  "ingest_mode": "single"
+  "comments_normalized": []
 }
 ```
 
 ## Chạy Kafka local
 
 ```bash
-cd layer1_ingestion
-docker compose up -d                 # Kafka :9092 + crawler container
+# Từ root repo
+docker compose up -d                 # Kafka :9092 + crawler + spark
 docker compose up -d kafka           # chỉ Kafka :9092
 docker compose --profile ui up -d    # kèm Kafka UI http://localhost:8080
 ```
@@ -79,9 +86,10 @@ docker compose --profile ui up -d    # kèm Kafka UI http://localhost:8080
 Thêm vào `.env`:
 
 ```bash
-STORAGE_BACKEND=auto            # auto -> adls nếu có credentials, ngược lại local mirror
-ADLS_CONNECTION_STRING="..."    # hoặc ADLS_ACCOUNT_NAME + ADLS_ACCOUNT_KEY
-ADLS_FILESYSTEM=lakehouse
+STORAGE_BACKEND=auto                  # auto -> adls nếu có credentials, ngược lại local mirror
+AZURE_STORAGE_ACCOUNT=stvnnewslakehouse
+AZURE_STORAGE_KEY=...                 # hoặc ADLS_CONNECTION_STRING="..."
+AZURE_STORAGE_CONTAINER=lakehouse
 ADLS_BACKFILL_PREFIX=bronze/backfill
 ADLS_LOCAL_ROOT=/workspace/lakehouse_local
 # ADLS_LOCAL_ROOT=./.lakehouse_local  # khi chạy host không có Azure
@@ -92,6 +100,6 @@ Khi chưa cấu hình Azure, `STORAGE_BACKEND=auto` sẽ ghi mirror local vào
 
 ## Tương thích code cũ
 
-Package gốc `crawler/` được giữ làm shim trỏ tới `layer1_ingestion/crawler/`,
+Package gốc `crawler/` được giữ làm shim trỏ tới `01_crawler/`,
 nên các lệnh local crawler/Drive (`run.py`, `crawl_categories.py`, `scripts/*`,
 tests) vẫn chạy bình thường.
