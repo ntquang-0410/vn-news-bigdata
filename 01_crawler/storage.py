@@ -373,8 +373,8 @@ def _wait_for_kafka_admin(
                 api_version_auto_timeout_ms=10000,
                 client_id="lakehouse-crawler-admin",
             )
-            metadata = admin.list_topics(timeout=10)
-            if topic not in metadata.topics:
+            topics = admin.list_topics()
+            if topic not in topics:
                 try:
                     admin.create_topics(
                         [

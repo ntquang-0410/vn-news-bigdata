@@ -9,6 +9,8 @@ from pathlib import Path
 
 import pyarrow.parquet as pq
 
+from unittest.mock import MagicMock, patch
+
 from crawler.adls_storage import LocalLakeStorage
 from crawler.compact import (
     build_compact_payload,
@@ -264,6 +266,30 @@ class PackerStorageTest(unittest.TestCase):
         self.assertEqual(args2.batch_size, 1000)
         self.assertEqual(args2.storage_backend, "local")
         self.assertIn("replay", parser._option_string_actions["--mode"].choices)
+
+
+class KafkaAdminTest(unittest.TestCase):
+    def test_wait_for_kafka_admin_uses_list_topics_without_timeout(self) -> None:
+        from crawler.storage import _wait_for_kafka_admin
+
+        admin = MagicMock()
+        admin.list_topics.return_value = []
+        with patch("crawler.storage.KafkaAdminClient", return_value=admin):
+            _wait_for_kafka_admin("kafka:9092", "vn_news_raw", 3, wait_seconds=1)
+        admin.list_topics.assert_called_once_with()
+        admin.create_topics.assert_called_once()
+        admin.close.assert_called_once()
+
+    def test_wait_for_kafka_admin_skips_create_when_topic_exists(self) -> None:
+        from crawler.storage import _wait_for_kafka_admin
+
+        admin = MagicMock()
+        admin.list_topics.return_value = ["vn_news_raw"]
+        with patch("crawler.storage.KafkaAdminClient", return_value=admin):
+            _wait_for_kafka_admin("kafka:9092", "vn_news_raw", 3, wait_seconds=1)
+        admin.list_topics.assert_called_once_with()
+        admin.create_topics.assert_not_called()
+        admin.close.assert_called_once()
 
 
 if __name__ == "__main__":
