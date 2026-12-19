@@ -1,10 +1,11 @@
-"""Vietnam News crawler.
+"""Compatibility shim: implementation moved to layer1_ingestion/crawler.
 
-Gồm 2 phần:
-- Crawler local (extractor, comments, categories, pipeline, ...) cho trích xuất
-  toàn bộ thông tin thô của bài báo / category.
-- Lakehouse crawler (config, storage, scraper, main) cho container Docker:
-  RSS/backfill/replay -> Kafka + Parquet trên RustFS.
+Legacy imports such as ``from crawler.paths import ...`` and tests keep
+working; new code should import from ``layer1_ingestion.crawler``.
 """
 
+from pathlib import Path
+
+_IMPL = Path(__file__).resolve().parent.parent / "layer1_ingestion" / "crawler"
+__path__ = [str(_IMPL)]
 __version__ = "2.0.0"

@@ -154,7 +154,12 @@ class SeenStore:
         timestamp = now_vn_iso()
         rows = []
         for record in records:
-            article_id = str(record.get("article_id", ""))
+            article_id = str(
+                record.get("global_article_id")
+                or record.get("article_id")
+                or record.get("source_article_id")
+                or ""
+            )
             if not article_id:
                 continue
             rows.append(
@@ -458,8 +463,14 @@ def produce_record(
     wait: bool = True,
     timeout: float = 60.0,
 ) -> Any:
-    """Gửi 1 record JSON UTF-8 lên Kafka; key mặc định là article_id."""
-    future = producer.send(topic, key=key or str(record["article_id"]), value=record)
+    """Gửi 1 record JSON UTF-8 lên Kafka; key mặc định global_article_id."""
+    default_key = (
+        record.get("global_article_id")
+        or record.get("article_id")
+        or record.get("source_article_id")
+        or ""
+    )
+    future = producer.send(topic, key=key or str(default_key), value=record)
     if wait:
         return future.get(timeout=timeout)
     return future

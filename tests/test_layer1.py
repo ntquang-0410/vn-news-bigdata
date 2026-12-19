@@ -1,0 +1,264 @@
+"""Test Layer 1: compact JSON, global_article_id, Packer archive -> Parquet, local storage."""
+
+from __future__ import annotations
+
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+import pyarrow.parquet as pq
+
+from crawler.adls_storage import LocalLakeStorage
+from crawler.compact import (
+    build_compact_payload,
+    compact_from_archive_dir,
+    global_article_id,
+    source_article_id_from_url,
+)
+from crawler.main import build_parser
+from crawler.packer import PACKER_PARQUET_FIELDS, pack_archive
+from crawler.storage import SeenStore
+from tests.test_sites import TUOITRE_HTML
+
+
+def write_archive_article(
+    root: Path,
+    article_id: str,
+    *,
+    source: str = "vnexpress",
+    category: dict | None = None,
+) -> Path:
+    if source == "vnexpress":
+        url = f"https://vnexpress.net/bai-viet-{article_id}.html"
+    else:
+        url = f"https://tuoitre.vn/bai-viet-{article_id}.htm"
+    d = root / f"{article_id}_bai-viet-{article_id}"
+    d.mkdir(parents=True)
+    cat = category or {
+        "source": source,
+        "name": "Thời sự",
+        "slug": "thoi-su",
+        "url": "https://vnexpress.net/thoi-su",
+    }
+    manifest = {
+        "url": url,
+        "final_url": url,
+        "article_id": article_id,
+        "title": f"Tiêu đề {article_id}",
+        "crawled_at": "2026-12-18T10:00:00+07:00",
+        "category": cat,
+        "article": {
+            "published_at": {"iso": "2026-12-18T08:00:00+07:00"},
+            "authors": ["Tác giả A"],
+            "tags": ["tag1", "tag2"],
+            "stats": {"chars": 100, "images": 1},
+        },
+        "comments": {
+            "site": source,
+            "available": True,
+            "error": None,
+            "total": 1,
+            "totalitem": 1,
+            "reply_total": 0,
+            "reply_fetched": 0,
+            "fetched": 1,
+        },
+    }
+    bundle = {
+        "crawl": {"crawled_at": "2026-12-18T10:00:00+07:00"},
+        "category": cat,
+        "source": {
+            "site": "vnexpress.net",
+            "site_name": source,
+            "url": url,
+            "canonical": url,
+            "article_id": article_id,
+        },
+        "article": {
+            "title": f"Tiêu đề {article_id}",
+            "sapo": f"Sapo {article_id}",
+            "text": f"Nội dung bài {article_id}",
+            "markdown": f"# Tiêu đề {article_id}\n\nNội dung",
+            "published_at": {"iso": "2026-12-18T08:00:00+07:00"},
+            "authors": ["Tác giả A"],
+            "tags": ["tag1", "tag2"],
+            "images": [
+                {
+                    "src": f"https://cdn.example/{article_id}.jpg",
+                    "caption": "Ảnh minh hoạ",
+                    "credit": "Nguồn",
+                    "alt": "alt",
+                }
+            ],
+            "section": [{"text": "Thời sự", "href": "https://vnexpress.net/thoi-su"}],
+        },
+    }
+    comments = {
+        "site": source,
+        "available": True,
+        "error": None,
+        "total": 1,
+        "totalitem": 1,
+        "reply_total": 0,
+        "reply_fetched": 0,
+        "fetched": 1,
+        "normalized": [
+            {
+                "id": "c1",
+                "parent_id": None,
+                "author": "Bạn đọc",
+                "content": "Bình luận hay",
+                "created_at": "2026-12-18T09:00:00+07:00",
+                "likes": 2,
+                "reply_count": 0,
+                "replies": [],
+            }
+        ],
+    }
+    (d / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
+    (d / "article.json").write_text(json.dumps(bundle, ensure_ascii=False), encoding="utf-8")
+    (d / "comments.json").write_text(json.dumps(comments, ensure_ascii=False), encoding="utf-8")
+    return d
+
+
+class CompactPayloadTest(unittest.TestCase):
+    def test_url_and_global_id(self) -> None:
+        self.assertEqual(
+            source_article_id_from_url(
+                "vnexpress", "https://vnexpress.net/bai-viet-5155533.html"
+            ),
+            "5155533",
+        )
+        self.assertEqual(
+            global_article_id("vnexpress", "5155533"), "vnexpress_5155533"
+        )
+        self.assertEqual(
+            source_article_id_from_url(
+                "tuoitre", "https://tuoitre.vn/bai-10026121413153975.htm"
+            ),
+            "10026121413153975",
+        )
+
+    def test_build_compact_payload_from_html(self) -> None:
+        payload = build_compact_payload(
+            TUOITRE_HTML,
+            "https://tuoitre.vn/bai-10026121413153975.htm",
+            source="tuoitre",
+            mode="single",
+            comments={
+                "site": "tuoitre",
+                "available": True,
+                "total": 1,
+                "fetched": 1,
+                "normalized": [{"id": "1", "content": "hay"}],
+            },
+        )
+        self.assertEqual(payload["global_article_id"], "tuoitre_10026121413153975")
+        self.assertEqual(payload["source_article_id"], "10026121413153975")
+        self.assertEqual(payload["schema_version"], 1)
+        self.assertEqual(payload["ingest_mode"], "single")
+        self.assertNotIn("raw_html", payload)
+        self.assertEqual(payload["category"]["slug"], "cong-nghe")
+        self.assertTrue(payload["images"])
+        self.assertEqual(payload["images"][0]["credit"], "REUTERS")
+        self.assertEqual(payload["comments_summary"]["total"], 1)
+        self.assertEqual(len(payload["comments"]), 1)
+        self.assertLess(len(json.dumps(payload, ensure_ascii=False).encode()), 20000)
+
+    def test_compact_from_archive_dir(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            write_archive_article(root, "5155001")
+            payload = compact_from_archive_dir(root / "5155001_bai-viet-5155001")
+            assert payload is not None
+            self.assertEqual(payload["global_article_id"], "vnexpress_5155001")
+            self.assertEqual(payload["category"]["slug"], "thoi-su")
+            self.assertEqual(payload["title"], "Tiêu đề 5155001")
+            self.assertEqual(payload["images"][0]["src"], "https://cdn.example/5155001.jpg")
+            self.assertEqual(payload["comments"][0]["content"], "Bình luận hay")
+            self.assertEqual(payload["ingest_mode"], "backfill")
+            self.assertNotIn("raw_html", payload)
+
+
+class PackerStorageTest(unittest.TestCase):
+    def test_pack_archive_creates_one_parquet_per_1000_style_batch(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            archive = base / "VN_News"
+            cache = base / "cache"
+            archive.mkdir()
+            for aid in ("5155001", "5155002", "5155003"):
+                write_archive_article(archive, aid)
+            batches = pack_archive(
+                archive,
+                cache,
+                batch_size=2,
+                run_ts="20261219_000000",
+                key_prefix="bronze/backfill",
+            )
+            self.assertEqual(len(batches), 2)
+            self.assertEqual([b["count"] for b in batches], [2, 1])
+            self.assertEqual(
+                batches[0]["key"], "bronze/backfill/batch_20261219_000000_0001.parquet"
+            )
+            table = pq.read_table(batches[0]["local_path"])
+            self.assertEqual(table.column_names, list(PACKER_PARQUET_FIELDS))
+            payload = json.loads(table.column("payload_json")[0].as_py())
+            self.assertTrue(payload["global_article_id"].startswith("vnexpress_"))
+            self.assertTrue(payload["global_article_id"])
+            self.assertNotIn("raw_html", payload)
+
+            storage = LocalLakeStorage(base / "lake")
+            for batch in batches:
+                uri = storage.upload_file(batch["local_path"], batch["key"])
+                self.assertTrue(Path(uri).exists())
+            self.assertEqual(len(storage.list_keys("bronze/backfill")), 2)
+            downloaded = storage.download_file(
+                batches[0]["key"], base / "download.parquet"
+            )
+            self.assertEqual(downloaded.stat().st_size, Path(batches[0]["local_path"]).stat().st_size)
+
+    def test_seen_store_accepts_compact_global_id(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = SeenStore(Path(tmp) / "seen.db")
+            payload = {
+                "global_article_id": "vnexpress_5155555",
+                "url": "https://vnexpress.net/a-5155555.html",
+                "source": "vnexpress",
+                "ingest_mode": "replay",
+                "title": "X",
+            }
+            store.mark(payload)
+            self.assertEqual(store.seen_ids(["vnexpress_5155555"]), {"vnexpress_5155555"})
+            self.assertEqual(store.count(source="vnexpress", mode="replay"), 1)
+            store.close()
+
+    def test_cli_has_four_modes_and_layer1_options(self) -> None:
+        parser = build_parser()
+        args = parser.parse_args(
+            ["--mode", "single", "--url", "https://vnexpress.net/a-1.html"]
+        )
+        self.assertEqual(args.mode, "single")
+        self.assertEqual(args.url, "https://vnexpress.net/a-1.html")
+        args2 = parser.parse_args(
+            [
+                "--mode",
+                "backfill",
+                "--input",
+                "/data/VN_News",
+                "--batch-size",
+                "1000",
+                "--storage-backend",
+                "local",
+            ]
+        )
+        self.assertEqual(args2.mode, "backfill")
+        self.assertEqual(args2.input, "/data/VN_News")
+        self.assertEqual(args2.batch_size, 1000)
+        self.assertEqual(args2.storage_backend, "local")
+        self.assertIn("replay", parser._option_string_actions["--mode"].choices)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -37,4 +37,4 @@ services-status:
 	./scripts/status_services.sh
 
 clean:
-	rm -rf __pycache__ crawler/__pycache__ scripts/__pycache__ tests/__pycache__
+	rm -rf __pycache__ crawler/__pycache__ layer1_ingestion/crawler/__pycache__ scripts/__pycache__ tests/__pycache__

@@ -4,6 +4,7 @@ lxml==6.2.1
 feedparser==6.0.14
 kafka-python-ng==2.2.3
 boto3==1.45.0
+azure-storage-file-datalake>=12.20.0
 pyarrow==26.0.1
 polars==2.2.0
 tenacity==9.2.1

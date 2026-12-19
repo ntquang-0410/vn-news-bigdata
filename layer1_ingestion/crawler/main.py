@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import gzip
+import json
 import logging
 import os
 import random
@@ -26,6 +28,7 @@ try:
         ALL_SOURCES,
         BACKFILL_BATCH_SIZE_DEFAULT,
         BACKFILL_CACHE_DIR,
+        BACKFILL_INPUT_DIR,
         BACKFILL_LIMIT_DEFAULT,
         FETCH_CONCURRENCY,
         KAFKA_BROKER,
@@ -33,6 +36,8 @@ try:
         MAX_PAGES_PER_CATEGORY,
         REPLAY_COUNT_DEFAULT,
         REPLAY_RATE_DEFAULT,
+        REQUEST_RETRIES,
+        REQUEST_TIMEOUT,
         RSS_INTERVAL_DEFAULT,
         S3_BACKFILL_PREFIX,
         S3_BUCKET,
@@ -40,6 +45,7 @@ try:
         SCHEMA_FIELDS,
         SOURCE_CONFIGS,
         STATE_DB_PATH,
+        STORAGE_BACKEND,
         all_rss_feeds,
         get_source_config,
         now_vn,
@@ -58,11 +64,21 @@ try:
         produce_record,
         upload_backfill_batch,
     )
-except ImportError:  # chạy trực tiếp `python main.py` trong container
+    from .compact import (
+        build_compact_payload,
+        compact_from_legacy_record,
+        global_article_id,
+        source_article_id_from_url,
+        source_from_url,
+    )
+    from .packer import pack_archive
+    from .adls_storage import backfill_prefix_for, create_lake_storage
+except ImportError:  # chạy trực tiếp legacy (ưu tiên package -m crawler.main)
     from config import (  # type: ignore[no-redef]
         ALL_SOURCES,
         BACKFILL_BATCH_SIZE_DEFAULT,
         BACKFILL_CACHE_DIR,
+        BACKFILL_INPUT_DIR,
         BACKFILL_LIMIT_DEFAULT,
         FETCH_CONCURRENCY,
         KAFKA_BROKER,
@@ -70,6 +86,8 @@ except ImportError:  # chạy trực tiếp `python main.py` trong container
         MAX_PAGES_PER_CATEGORY,
         REPLAY_COUNT_DEFAULT,
         REPLAY_RATE_DEFAULT,
+        REQUEST_RETRIES,
+        REQUEST_TIMEOUT,
         RSS_INTERVAL_DEFAULT,
         S3_BACKFILL_PREFIX,
         S3_BUCKET,
@@ -77,6 +95,7 @@ except ImportError:  # chạy trực tiếp `python main.py` trong container
         SCHEMA_FIELDS,
         SOURCE_CONFIGS,
         STATE_DB_PATH,
+        STORAGE_BACKEND,
         all_rss_feeds,
         get_source_config,
         now_vn,
@@ -94,6 +113,18 @@ except ImportError:  # chạy trực tiếp `python main.py` trong container
         flush_producer,
         produce_record,
         upload_backfill_batch,
+    )
+    from compact import (  # type: ignore[no-redef]
+        build_compact_payload,
+        compact_from_legacy_record,
+        global_article_id,
+        source_article_id_from_url,
+        source_from_url,
+    )
+    from packer import pack_archive  # type: ignore[no-redef]
+    from adls_storage import (  # type: ignore[no-redef]
+        backfill_prefix_for,
+        create_lake_storage,
     )
 
 logger = logging.getLogger("crawler.main")
@@ -199,17 +230,20 @@ async def _rss_round(
             if cfg is not None and not cfg.matches_article(url):
                 continue
             item["url"] = url
-            article_id = article_id_for(url)
-            existing = candidates.get(article_id)
+            item_source = str(item.get("source") or "")
+            article_key = global_article_id(
+                item_source, source_article_id_from_url(item_source, url)
+            )
+            existing = candidates.get(article_key)
             if existing is None:
-                candidates[article_id] = item
+                candidates[article_key] = item
                 continue
             # Nếu bài xuất hiện ở cả feed "Tin mới nhất" lẫn chuyên mục cụ thể,
             # ưu tiên category cụ thể hơn.
             old_cat = str(existing.get("category_raw", "")).casefold()
             new_cat = str(item.get("category_raw", "")).casefold()
             if old_cat in generic_categories and new_cat not in generic_categories:
-                candidates[article_id] = item
+                candidates[article_key] = item
 
     if not candidates:
         logger.info("RSS: không có bài mới trong vòng này")
@@ -218,8 +252,8 @@ async def _rss_round(
     already = seen.seen_ids(candidates.keys())
     new_items = [
         item
-        for article_id, item in candidates.items()
-        if article_id not in already
+        for article_key, item in candidates.items()
+        if article_key not in already
     ]
     logger.info(
         "RSS: %d entry duy nhất, %d bài mới (đã bỏ qua %d bài đã thấy)",
@@ -242,16 +276,119 @@ async def _rss_round(
             )
             continue
         assert record is not None
+        payload = compact_from_legacy_record(record)
         try:
-            _produce_with_retry(producer, topic, record)
-            seen.mark(record)
+            _produce_with_retry(producer, topic, payload)
+            seen.mark(payload)
             sent += 1
         except Exception as exc:  # noqa: BLE001
             failed += 1
-            logger.error("Không gửi được bài %s: %s", record.get("url"), exc)
+            logger.error(
+                "Không gửi được bài %s: %s",
+                payload.get("global_article_id") or payload.get("url"),
+                exc,
+            )
 
     flush_producer(producer, timeout=120)
     return sent, failed, feed_errors
+
+
+# ---------------------------------------------------------------------------
+# Mode LIVE-ONE: single --url (RAM-only, compact JSON ~20KB -> Kafka)
+# ---------------------------------------------------------------------------
+
+
+async def _single_comments(html: str, url: str, *, max_pages: int = 100) -> dict[str, Any] | None:
+    """Lấy bình luận cho single mode (chạy sync fetcher trong thread)."""
+    from .comments import fetch_comments
+    from .extractor import extract_page
+    from .fetcher import Fetcher
+
+    data = extract_page(html, url)
+    article_id = data["source"].get("article_id")
+    if not article_id:
+        return None
+    config = data.get("comments_config") or {}
+    site_name = data["source"].get("site_name")
+    site_id = (
+        config.get("site_id")
+        or data["meta"]["lookup"].get("tt_site_id_new")
+        or 1003497
+    )
+    object_type = int(config.get("article_type") or 1)
+    fetcher = Fetcher(timeout=REQUEST_TIMEOUT, retries=REQUEST_RETRIES, delay=0.0)
+    return await asyncio.to_thread(
+        fetch_comments,
+        fetcher,
+        site_name=site_name,
+        article_id=article_id,
+        site_id=site_id,
+        object_type=object_type,
+        max_pages=max_pages,
+        referer=url,
+    )
+
+
+async def run_single(args: argparse.Namespace) -> int:
+    if not args.url:
+        logger.error("Mode single cần --url \"https://...\"")
+        return 2
+    url = clean_url(args.url)
+    if not url:
+        logger.error("URL không hợp lệ: %s", args.url)
+        return 2
+    source = source_from_url(url)
+    logger.info("=== MODE SINGLE === url=%s source=%s", url, source)
+    seen = SeenStore(args.state_db)
+    producer = None
+    try:
+        async with NewsScraper() as scraper:
+            html = await scraper.fetch_text(url)
+        comments = None
+        if not args.no_comments:
+            try:
+                comments = await _single_comments(
+                    html, url, max_pages=args.max_comment_pages
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Không lấy được comments single: %s", exc)
+        payload = build_compact_payload(
+            html,
+            url,
+            source=source,
+            comments=comments,
+            mode="single",
+        )
+        raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        gz = gzip.compress(raw)
+        logger.info(
+            "Single compact: global_article_id=%s json=%.1f KB gzip=%.1f KB images=%d comments=%d",
+            payload.get("global_article_id"),
+            len(raw) / 1024,
+            len(gz) / 1024,
+            len(payload.get("images") or []),
+            len(payload.get("comments") or []),
+        )
+        if args.dry_run:
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
+        else:
+            producer = create_kafka_producer(KAFKA_BROKER, KAFKA_TOPIC)
+            _produce_with_retry(producer, KAFKA_TOPIC, payload)
+            flush_producer(producer, timeout=120)
+            logger.info(
+                "Đã gửi single lên Kafka topic=%s key=%s",
+                KAFKA_TOPIC,
+                payload.get("global_article_id"),
+            )
+        seen.mark(payload)
+    finally:
+        if producer is not None:
+            try:
+                flush_producer(producer, timeout=60)
+            except Exception:  # noqa: BLE001
+                pass
+        seen.close()
+    return 0
 
 
 async def run_rss(args: argparse.Namespace) -> int:
@@ -313,152 +450,57 @@ async def run_rss(args: argparse.Namespace) -> int:
 
 
 async def run_backfill(args: argparse.Namespace) -> int:
-    sources = parse_sources(args.sources)
-    batch_size = max(1, args.batch_size)
-    limits = _per_source_limits(args.limit, sources)
-    run_dt = now_vn()
-    run_ts = run_dt.strftime("%Y%m%d_%H%M%S")
-    cache_dir = Path(args.cache_dir)
-    cache_dir.mkdir(parents=True, exist_ok=True)
-
+    """Mode backfill (Packer): archive USB/Drive -> Parquet 1.000 bài/file -> ADLS/local."""
+    input_dir = getattr(args, "input", BACKFILL_INPUT_DIR) or BACKFILL_INPUT_DIR
+    batch_size = max(1, int(getattr(args, "batch_size", BACKFILL_BATCH_SIZE_DEFAULT) or 1000))
+    sources = set(parse_sources(args.sources))
     logger.info(
-        "=== MODE BACKFILL === sources=%s limit=%d batch_size=%d "
-        "s3=%s/%s cache=%s",
-        ",".join(sources),
-        args.limit,
+        "=== MODE BACKFILL (PACKER) === input=%s batch_size=%d limit=%d storage_backend=%s cache=%s",
+        input_dir,
         batch_size,
-        S3_ENDPOINT,
-        S3_BUCKET,
-        cache_dir,
+        int(getattr(args, "limit", 0) or 0),
+        getattr(args, "storage_backend", STORAGE_BACKEND),
+        args.cache_dir,
     )
-
-    seen = SeenStore(args.state_db)
-    s3 = S3Storage()
-    try:
-        s3.ensure_bucket()
-    except Exception as exc:  # noqa: BLE001
-        logger.error("Không kết nối/khởi tạo được bucket S3: %s", exc)
-        seen.close()
+    storage = create_lake_storage(getattr(args, "storage_backend", None))
+    prefix = backfill_prefix_for(storage)
+    logger.info("Storage đích: %s | prefix=%s", storage.describe(), prefix)
+    batches = pack_archive(
+        input_dir,
+        args.cache_dir,
+        batch_size=batch_size,
+        limit=int(getattr(args, "limit", 0) or 0),
+        sources=sources,
+        key_prefix=prefix,
+    )
+    if not batches:
+        logger.error("Không tìm thấy bài hợp lệ trong archive %s", input_dir)
         return 1
-
-    total_uploaded = 0
-    total_failed = 0
-    total_batches = 0
-
-    try:
-        async with NewsScraper() as scraper:
-            for source in sources:
-                target = limits.get(source, 0)
-                if target <= 0:
-                    continue
-                cfg = get_source_config(source)
-                already = seen.count(source=source, mode="backfill")
-                discover_target = target + already
-                logger.info(
-                    "[%s] mục tiêu=%d, đã backfill trước đó=%d -> tìm %d URL",
-                    source,
-                    target,
-                    already,
-                    discover_target,
-                )
-                items = await scraper.discover_backfill(
-                    cfg,
-                    discover_target,
-                    max_pages_per_category=args.max_pages_per_category,
-                )
-                seen_ids = seen.seen_ids(article_id_for(item["url"]) for item in items)
-                unseen = [
-                    item
-                    for item in items
-                    if article_id_for(item["url"]) not in seen_ids
-                ][:target]
-                logger.info(
-                    "[%s] phát hiện %d URL, lấy %d bài chưa cào để tải chi tiết",
-                    source,
-                    len(items),
-                    len(unseen),
-                )
-                if not unseen:
-                    logger.info("[%s] không còn bài mới để backfill", source)
-                    continue
-
-                buffer: list[dict[str, Any]] = []
-                batch_idx = 0
-                source_uploaded = 0
-                source_failed = 0
-                source_started = time.monotonic()
-
-                async def flush_buffer() -> None:
-                    nonlocal buffer, batch_idx, total_uploaded
-                    nonlocal total_batches, source_uploaded
-                    if not buffer:
-                        return
-                    batch_idx += 1
-                    info = upload_backfill_batch(
-                        buffer,
-                        source=source,
-                        batch_idx=batch_idx,
-                        run_ts=run_ts,
-                        s3=s3,
-                        cache_dir=cache_dir,
-                    )
-                    seen.mark_many(buffer, status="done")
-                    total_uploaded += len(buffer)
-                    total_batches += 1
-                    source_uploaded += len(buffer)
-                    logger.info(
-                        "[%s] batch #%d: %d bài | %.1f KB | %s",
-                        source,
-                        batch_idx,
-                        info["count"],
-                        info["bytes"] / 1024,
-                        info["s3_url"],
-                    )
-                    buffer = []
-
-                for chunk in _chunks(unseen, batch_size):
-                    async for record, error_item in scraper.fetch_articles(
-                        chunk, concurrency=args.concurrency
-                    ):
-                        if error_item is not None:
-                            source_failed += 1
-                            total_failed += 1
-                            if source_failed <= 10 or source_failed % 50 == 0:
-                                logger.warning(
-                                    "[%s] tải lỗi (%d): %s | %s",
-                                    source,
-                                    source_failed,
-                                    error_item.get("url"),
-                                    error_item.get("error"),
-                                )
-                            continue
-                        assert record is not None
-                        buffer.append(record)
-                        if len(buffer) >= batch_size:
-                            await flush_buffer()
-
-                await flush_buffer()
-                elapsed = time.monotonic() - source_started
-                rate = source_uploaded / elapsed if elapsed > 0 else 0.0
-                logger.info(
-                    "[%s] xong: upload=%d lỗi=%d batches=%d thời_gian=%.1fs (%.1f bài/s)",
-                    source,
-                    source_uploaded,
-                    source_failed,
-                    batch_idx,
-                    elapsed,
-                    rate,
-                )
-    finally:
-        seen.close()
-
+    uploaded = 0
+    total_bytes = 0
+    for batch in batches:
+        if getattr(args, "dry_run", False):
+            uri = f"dry-run:{batch['key']}"
+        else:
+            uri = storage.upload_file(batch["local_path"], batch["key"])
+        batch["uri"] = uri
+        uploaded += int(batch["count"])
+        total_bytes += int(batch["bytes"])
+        logger.info(
+            "Upload Packer batch #%d: %d bài | %.1f KB | %s",
+            batch["batch_idx"],
+            batch["count"],
+            batch["bytes"] / 1024,
+            uri,
+        )
     logger.info(
-        "BACKFILL hoàn tất: tổng bài upload=%d, batch=%d, lỗi=%d",
-        total_uploaded,
-        total_batches,
-        total_failed,
+        "BACKFILL/PACKER hoàn tất: %d bài -> %d file Parquet | %.1f MB | %s",
+        uploaded,
+        len(batches),
+        total_bytes / 1024 / 1024,
+        storage.describe(),
     )
-    return 0 if total_uploaded > 0 or total_failed == 0 else 1
+    return 0
 
 
 # ---------------------------------------------------------------------------
@@ -467,44 +509,46 @@ async def run_backfill(args: argparse.Namespace) -> int:
 
 
 def _collect_replay_sources(
-    s3: S3Storage, cache_dir: Path, use_s3: bool
+    storage: Any,
+    cache_dir: Path,
+    *,
+    use_remote: bool,
+    prefix: str,
 ) -> list[tuple[str, str]]:
-    """Trả về danh sách ("s3", key) hoặc ("local", path) chứa Parquet backfill."""
-    files: list[tuple[str, str]] = []
-    if use_s3:
+    """Trả về danh sách ("local", path) hoặc ("remote", key) chứa Parquet backfill."""
+    local_files = sorted(
+        str(path) for path in cache_dir.rglob("*.parquet") if path.is_file()
+    )
+    if local_files:
+        logger.info("Replay dùng %d file Parquet local trong %s", len(local_files), cache_dir)
+        return [("local", path) for path in local_files]
+    if use_remote:
         try:
             keys = [
                 key
-                for key in s3.list_keys(f"{S3_BACKFILL_PREFIX}/")
+                for key in storage.list_keys(f"{prefix.strip('/')}/")
                 if key.lower().endswith(".parquet")
             ]
             if keys:
-                logger.info("Tìm thấy %d file Parquet trên RustFS", len(keys))
-                files = [("s3", key) for key in keys]
+                logger.info(
+                    "Tìm thấy %d file Parquet trên %s", len(keys), storage.describe()
+                )
+                return [("remote", key) for key in keys]
         except Exception as exc:  # noqa: BLE001
-            logger.warning("Không list được Parquet trên RustFS: %s", exc)
-
-    if not files:
-        local_files = sorted(
-            str(path) for path in cache_dir.rglob("*.parquet") if path.is_file()
-        )
-        logger.info(
-            "Fallback local: %d file Parquet trong %s", len(local_files), cache_dir
-        )
-        files = [("local", path) for path in local_files]
-    return files
+            logger.warning("Không list được Parquet trên remote: %s", exc)
+    return []
 
 
 def _local_replay_path(
-    kind: str, ref: str, s3: S3Storage, cache_dir: Path
+    kind: str, ref: str, storage: Any, cache_dir: Path
 ) -> Path:
     if kind == "local":
         return Path(ref)
-    # Giữ nguyên cấu trúc tương đối dưới cache_dir/_replay_s3/
+    # Giữ nguyên cấu trúc tương đối dưới cache_dir/_replay_remote/
     safe = ref.lstrip("/").replace("/", "__")
-    target = cache_dir / "_replay_s3" / safe
+    target = cache_dir / "_replay_remote" / safe
     if not target.exists():
-        s3.download_file(ref, target)
+        storage.download_file(ref, target)
     return target
 
 
@@ -522,13 +566,16 @@ async def run_replay(args: argparse.Namespace) -> int:
         "random" if args.random else "sequential",
     )
 
-    s3 = S3Storage()
-    file_refs = _collect_replay_sources(s3, cache_dir, use_s3=not args.local_only)
+    storage = create_lake_storage(getattr(args, "storage_backend", None))
+    prefix = backfill_prefix_for(storage)
+    file_refs = _collect_replay_sources(
+        storage, cache_dir, use_remote=not args.local_only, prefix=prefix
+    )
     if not file_refs:
         logger.error(
-            "Không tìm thấy file Parquet nào trên RustFS (%s/%s/) hoặc local (%s)",
-            S3_ENDPOINT,
-            S3_BUCKET,
+            "Không tìm thấy file Parquet nào trên %s (%s/) hoặc local (%s)",
+            storage.describe(),
+            prefix,
             cache_dir,
         )
         return 1
@@ -543,12 +590,31 @@ async def run_replay(args: argparse.Namespace) -> int:
     last_report = 0
     target_total = count
 
+    def make_replay_payload(row: dict[str, Any]) -> dict[str, Any]:
+        raw_payload = row.get("payload_json")
+        if raw_payload:
+            payload = json.loads(str(raw_payload))
+        else:
+            payload = compact_from_legacy_record(row)
+        payload["ingest_mode"] = "replay"
+        payload["crawled_at"] = now_vn_iso()
+        if not payload.get("global_article_id"):
+            aid = str(payload.get("source_article_id") or payload.get("article_id") or "")
+            if not aid:
+                aid = source_article_id_from_url(
+                    str(payload.get("source") or ""), str(payload.get("url") or "")
+                )
+            payload["global_article_id"] = global_article_id(
+                str(payload.get("source") or "unknown"), aid
+            )
+        return payload
+
     try:
         for kind, ref in file_refs:
             if sent >= count:
                 break
             try:
-                local_path = _local_replay_path(kind, ref, s3, cache_dir)
+                local_path = _local_replay_path(kind, ref, storage, cache_dir)
                 df = pl.read_parquet(str(local_path))
             except Exception as exc:  # noqa: BLE001
                 logger.warning("Không đọc được file %s: %s", ref, exc)
@@ -569,35 +635,22 @@ async def run_replay(args: argparse.Namespace) -> int:
             for row_idx in indices:
                 try:
                     row = df.row(row_idx, named=True)
+                    payload = make_replay_payload(row)
                 except Exception as exc:  # noqa: BLE001
                     errors += 1
                     logger.warning("Lỗi đọc dòng %d của %s: %s", row_idx, ref, exc)
                     continue
 
-                payload: dict[str, str] = {}
-                for field in SCHEMA_FIELDS:
-                    value = row.get(field)
-                    payload[field] = "" if value is None else str(value)
-                payload["ingest_mode"] = "replay"
-                payload["crawled_at"] = now_vn_iso()
-                if not payload["article_id"]:
-                    payload["article_id"] = article_id_for(payload["url"])
-
+                key = str(payload.get("global_article_id") or payload.get("article_id") or "")
                 try:
-                    produce_record(
-                        producer,
-                        KAFKA_TOPIC,
-                        payload,
-                        key=payload["article_id"],
-                        wait=False,
-                    )
+                    produce_record(producer, KAFKA_TOPIC, payload, key=key, wait=False)
                     sent += 1
                 except Exception as exc:  # noqa: BLE001
                     errors += 1
                     logger.warning(
                         "Gửi replay lỗi ở bài %d (%s): %s",
                         sent + 1,
-                        payload["article_id"],
+                        key,
                         exc,
                     )
                     continue
@@ -660,13 +713,13 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="lakehouse-crawler",
         description=(
-            "Crawler cho Vietnam News Data Lakehouse: VnExpress, Tuổi Trẻ, Dân trí. "
-            "Hỗ trợ 3 chế độ rss / backfill / replay."
+            "Crawler Layer 1 cho Vietnam News Data Lakehouse: VnExpress, Tuổi Trẻ, Dân trí. "
+            "Hỗ trợ 4 chế độ single / rss / backfill (Packer) / replay."
         ),
     )
     parser.add_argument(
         "--mode",
-        choices=("rss", "backfill", "replay"),
+        choices=("single", "rss", "backfill", "replay"),
         default=os.getenv("CRAWLER_MODE", "rss"),
         help="Chế độ chạy (mặc định: rss)",
     )
@@ -689,24 +742,47 @@ def build_parser() -> argparse.ArgumentParser:
         help="Chỉ quét RSS 1 vòng rồi thoát (tiện cho docker exec test)",
     )
 
-    backfill = parser.add_argument_group("backfill mode")
+    single = parser.add_argument_group("single mode")
+    single.add_argument(
+        "--url",
+        default="",
+        help="URL bài báo cần cào nóng (mode single), chạy hoàn toàn trên RAM",
+    )
+    single.add_argument(
+        "--no-comments",
+        action="store_true",
+        help="Không gọi API bình luận ở mode single",
+    )
+    single.add_argument(
+        "--max-comment-pages",
+        type=int,
+        default=100,
+        help="Giới hạn trang bình luận ở mode single (mặc định 100)",
+    )
+
+    backfill = parser.add_argument_group("backfill mode (Packer)")
+    backfill.add_argument(
+        "--input",
+        default=BACKFILL_INPUT_DIR,
+        help=f"Folder archive USB/Drive đầu vào (mặc định: {BACKFILL_INPUT_DIR})",
+    )
     backfill.add_argument(
         "--limit",
         type=int,
-        default=BACKFILL_LIMIT_DEFAULT,
-        help="Tổng số bài cần backfill (chia đều cho các nguồn)",
+        default=0,
+        help="Giới hạn số bài đóng gói (0 = tất cả)",
     )
     backfill.add_argument(
         "--batch-size",
         type=int,
-        default=BACKFILL_BATCH_SIZE_DEFAULT,
+        default=1000,
         help="Số bài mỗi file Parquet (mặc định 1000)",
     )
     backfill.add_argument(
         "--max-pages-per-category",
         type=int,
         default=MAX_PAGES_PER_CATEGORY,
-        help="Số trang tối đa mỗi category khi fallback phân trang",
+        help="(legacy) Số trang tối đa mỗi category",
     )
 
     replay = parser.add_argument_group("replay mode")
@@ -734,6 +810,17 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     parser.add_argument(
+        "--storage-backend",
+        choices=("auto", "adls", "local", "s3"),
+        default=STORAGE_BACKEND,
+        help="Backend storage cho backfill/replay: auto|adls|local|s3",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Không gửi Kafka/upload thật (single in JSON, backfill chỉ pack local)",
+    )
+    parser.add_argument(
         "--state-db",
         default=STATE_DB_PATH,
         help="Đường dẫn SQLite checkpoint",
@@ -758,6 +845,8 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 async def async_main(args: argparse.Namespace) -> int:
+    if args.mode == "single":
+        return await run_single(args)
     if args.mode == "rss":
         return await run_rss(args)
     if args.mode == "backfill":
@@ -774,12 +863,11 @@ def main(argv: list[str] | None = None) -> int:
     os.environ["LOG_LEVEL"] = args.log_level
     setup_logging()
     logger.info(
-        "Khởi động crawler: mode=%s kafka=%s topic=%s s3=%s/%s state_db=%s",
+        "Khởi động Layer 1 crawler: mode=%s kafka=%s topic=%s storage=%s state_db=%s",
         args.mode,
         KAFKA_BROKER,
         KAFKA_TOPIC,
-        S3_ENDPOINT,
-        S3_BUCKET,
+        args.storage_backend,
         args.state_db,
     )
     try:

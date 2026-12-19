@@ -1,2 +1,2 @@
--r crawler/requirements.txt
+-r layer1_ingestion/crawler/requirements.txt
 requests==2.33.1

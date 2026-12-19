@@ -363,10 +363,26 @@ Mỗi block giữ cả `text` đã chuẩn hoá và `html` gốc để không m�
 
 ## 5. Kiến trúc
 
+Repo được tổ chức theo 5 lớp của kiến trúc đích:
+
+```text
+layer1_ingestion/       # Crawler & Packer 4 mode + Kafka 4.4.0 local
+├── crawler/            # package implementation (main/storage/compact/packer/adls...)
+└── kafka/              # docker-compose Kafka KRaft + Kafka UI
+layer2_storage/spark/   # (đang xây dựng) Spark 4.2.1 + Delta trên ADLS Gen2
+layer3_metadata/        # (đang xây dựng) _delta_log + Synapse SQL Catalog
+layer4_api/             # (đang xây dựng) Synapse Serverless SQL + Qdrant Cloud
+layer5_consumption/     # (đang xây dựng) Power BI, Synapse Studio, Streamlit RAG
+scripts/                # legacy: collector USB/Drive + sync + vận hành dịch vụ
+crawler/                # shim tương thích trỏ về layer1_ingestion/crawler
+```
+
+Cây code crawler chi tiết:
+
 ```
 run.py                  # entry point cào bài lẻ
 crawl_categories.py     # entry point tree/list/crawl theo category
-crawler/
+layer1_ingestion/crawler/
 ├── cli.py              # argparse, in tóm tắt, xử lý nhiều URL
 ├── category_cli.py     # CLI tree / list / crawl hàng loạt
 ├── categories.py       # cây category, phân trang, phát hiện URL bài
@@ -374,7 +390,10 @@ crawler/
 ├── sites.py            # cấu hình selector/rule cho từng site
 ├── extractor.py        # bóc meta, JSON-LD, dataLayer, block nội dung
 ├── comments.py         # API bình luận VnExpress / Tuổi Trẻ / Dân trí
-├── storage.py          # ghi JSON/text, tải ảnh, đặt tên file an toàn
+├── storage.py          # SQLite seen_urls + Kafka producer + legacy S3
+├── compact.py          # JSON compact (~20KB) + global_article_id
+├── packer.py           # Packer archive USB -> Parquet 1.000 bài/file
+├── adls_storage.py     # Azure ADLS Gen2 / local mirror / S3 legacy
 ├── pipeline.py         # ghép các bước, tạo manifest
 └── utils.py            # clean text, slug, sha256, parse datetime
 ```
@@ -429,7 +448,7 @@ Công cụ phục vụ học tập/nghiên cứu và trích xuất dữ liệu c
 
 ## 8. Thêm site mới
 
-Chỉ cần thêm một `SiteConfig` trong `crawler/sites.py`:
+Chỉ cần thêm một `SiteConfig` trong `layer1_ingestion/crawler/sites.py`:
 
 ```python
 NEWSITE = SiteConfig(
@@ -460,13 +479,16 @@ python3 -m unittest discover -s tests -v
 
 21 test offline cho VnExpress, Tuổi Trẻ, Dân trí, bình luận, category và generic fallback.
 
-## 10. Lakehouse Crawler (Docker / Kafka / RustFS)
+## 10. Lakehouse Layer 1 — Crawler & Packer (4 mode) + Kafka Local
 
-Container crawler cho Vietnam News Data Lakehouse (3 chế độ `rss`, `backfill`,
-`replay`; ghi Kafka `vn_news_raw` và Parquet Snappy lên RustFS) nằm trong
-[`crawler/README.md`](crawler/README.md) với các file:
-`crawler/Dockerfile`, `crawler/requirements.txt`, `crawler/config.py`,
-`crawler/storage.py`, `crawler/scraper.py`, `crawler/main.py`.
+Container Lớp 1 nằm trong [`layer1_ingestion/README.md`](layer1_ingestion/README.md)
+với 4 mode `single`, `rss`, `backfill` (Packer archive USB → Parquet 1.000 bài/file),
+`replay`; gửi JSON compact ~20KB gzip vào Kafka local và upload Parquet lên
+Azure ADLS Gen2 `bronze/backfill/` (hoặc local mirror khi chưa cấu hình Azure).
+
+Các file chính: `layer1_ingestion/crawler/main.py`, `compact.py`, `packer.py`,
+`adls_storage.py`, `storage.py`, `scraper.py`, `Dockerfile`, `requirements.txt`;
+Kafka local: `layer1_ingestion/kafka/docker-compose.yml`.
 
 ## 11. Bố cục output, Drive & crawl liên tục
 
