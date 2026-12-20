@@ -1,0 +1,4 @@
+underthesea==9.5.0
+qdrant-client==1.20.1
+sentence-transformers==6.3.0
+python-dotenv==1.2.4

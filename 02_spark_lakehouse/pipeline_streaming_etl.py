@@ -1,0 +1,260 @@
+#!/usr/bin/env python3
+"""Unified Spark Structured Streaming job: Kafka -> Bronze -> Silver -> Qdrant -> Gold.
+
+Mỗi micro-batch (``foreachBatch``) thực hiện:
+1. Ghi nguyên gói JSON vào ``bronze/live_raw`` (Delta).
+2. Tách & upsert 4 bảng Silver Delta (articles, article_images, article_tags, article_comments).
+3. Nhúng ``passage: title. sapo`` & upsert bài mới trong batch lên Qdrant Cloud.
+4. Cập nhật 3 bảng Gold Delta định kỳ (mỗi 5 batch hoặc ``GOLD_EVERY_BATCH=true``).
+
+Biến môi trường:
+- ``KAFKA_STARTING_OFFSETS``: ``latest`` (mặc định) hoặc ``earliest`` khi test.
+- ``GOLD_EVERY_BATCH``: ``true`` để cập nhật Gold mọi batch.
+- ``GOLD_REFRESH_EVERY_BATCHES``: chu kỳ batch cập nhật Gold (mặc định 5).
+- ``KAFKA_MAX_OFFSETS_PER_TRIGGER``: giới hạn số message mỗi micro-batch (mặc định 500).
+- ``STREAM_TRIGGER_INTERVAL``: processingTime, mặc định ``10 seconds``.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import os
+import sys
+import time
+from pathlib import Path
+
+try:
+    from . import qdrant_sync, spark_session, transforms
+except ImportError:  # pragma: no cover - spark-submit chạy script trực tiếp
+    import qdrant_sync  # type: ignore[no-redef]
+    import spark_session  # type: ignore[no-redef]
+    import transforms  # type: ignore[no-redef]
+
+logger = logging.getLogger("lakehouse.streaming")
+
+
+def configure_logging() -> None:
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s | %(levelname)-7s | %(name)s | %(message)s",
+        datefmt="%Y-%m-%d %H:%M:%S",
+        stream=sys.stdout,
+    )
+    for noisy in ("py4j", "org.apache", "delta", "kafka", "httpx", "httpx2", "huggingface_hub"):
+        logging.getLogger(noisy).setLevel(logging.WARNING)
+
+
+def _env_bool(name: str, default: bool = False) -> bool:
+    value = os.getenv(name)
+    if value is None:
+        return default
+    return value.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Kafka -> Bronze/Silver/Gold Delta + Qdrant Cloud"
+    )
+    parser.add_argument(
+        "--local-path",
+        default=None,
+        help="Gốc lakehouse local (test không cần Azure)",
+    )
+    parser.add_argument(
+        "--starting-offsets",
+        default=os.getenv("KAFKA_STARTING_OFFSETS", "latest"),
+        help="latest (mặc định) | earliest | JSON offsets",
+    )
+    parser.add_argument(
+        "--checkpoint-location",
+        default=os.getenv("SPARK_CHECKPOINT_LOCATION", ""),
+        help="Thư mục checkpoint streaming (mặc định <base>/checkpoints/vn_news_stream_etl)",
+    )
+    parser.add_argument(
+        "--no-qdrant",
+        action="store_true",
+        help="Tắt bước nhúng/upsert Qdrant (dùng khi test offline)",
+    )
+    parser.add_argument(
+        "--gold-every-batch",
+        action="store_true",
+        default=_env_bool("GOLD_EVERY_BATCH", False),
+        help="Cập nhật Gold mọi micro-batch (hoặc đặt GOLD_EVERY_BATCH=true)",
+    )
+    parser.add_argument(
+        "--gold-refresh-every",
+        type=int,
+        default=int(os.getenv("GOLD_REFRESH_EVERY_BATCHES", "5")),
+        help="Chu kỳ batch cập nhật Gold (mặc định 5)",
+    )
+    parser.add_argument(
+        "--available-now",
+        action="store_true",
+        help="Chạy tới khi xử lý hết dữ liệu hiện có rồi dừng (test)",
+    )
+    return parser
+
+
+def make_batch_processor(
+    spark,
+    base_path: str,
+    *,
+    use_qdrant: bool,
+    gold_every_batch: bool,
+    gold_refresh_every: int,
+):
+    bronze_live_raw_path = f"{base_path.rstrip('/')}/bronze/live_raw"
+
+    def process_batch(batch_df, batch_id: int) -> None:
+        started = time.time()
+        batch_df = batch_df.persist()
+        try:
+            row_count = batch_df.count()
+            if row_count == 0:
+                logger.info("Batch %d: không có message mới", batch_id)
+                return
+
+            # 1) Bronze live_raw Delta
+            bronze_rows = batch_df.select(
+                "global_article_id", "raw_payload", "ingest_mode", "crawled_at"
+            )
+            bronze_rows.write.format("delta").mode("append").save(bronze_live_raw_path)
+
+            # 2) Silver Delta (4 bảng, upsert idempotent)
+            tables = transforms.extract_silver_tables(
+                spark, batch_df, payload_col="raw_payload"
+            )
+            transforms.upsert_silver_tables(spark, tables, base_path)
+
+            # 3) Qdrant Cloud: nhúng & upsert các bài mới trong batch
+            if use_qdrant and qdrant_sync.qdrant_configured():
+                try:
+                    synced = qdrant_sync.sync_articles_df(tables["articles"])
+                    logger.info("Batch %d: đã upsert %d bài lên Qdrant", batch_id, synced)
+                except Exception as exc:  # noqa: BLE001 - không làm chết ELT nếu Qdrant lỗi
+                    logger.exception("Batch %d: lỗi Qdrant (bỏ qua): %s", batch_id, exc)
+            elif use_qdrant:
+                logger.warning(
+                    "Batch %d: bỏ qua Qdrant vì thiếu QDRANT_URL/QDRANT_API_KEY", batch_id
+                )
+
+            # 4) Gold Delta định kỳ
+            if gold_every_batch or (batch_id % max(1, int(gold_refresh_every)) == 0):
+                # Giải phóng model embedding (nếu vừa dùng) để tránh OOM khi MLlib TF-IDF chạy
+                qdrant_sync.release_embedding_model()
+                gold_counts = transforms.rebuild_gold_tables(spark, base_path)
+                logger.info(
+                    "Batch %d: rebuild Gold xong %s",
+                    batch_id,
+                    json.dumps(gold_counts, ensure_ascii=False),
+                )
+
+            logger.info(
+                "Batch %d: %d message -> Bronze/Silver xong trong %.1fs",
+                batch_id,
+                row_count,
+                time.time() - started,
+            )
+        finally:
+            batch_df.unpersist()
+
+    return process_batch
+
+
+def main(argv: list[str] | None = None) -> int:
+    configure_logging()
+    args = build_parser().parse_args(argv)
+
+    local_mode = bool(args.local_path)
+    if args.local_path:
+        base_path = str(Path(args.local_path).expanduser().resolve())
+    else:
+        base_path = spark_session.default_base_uri().rstrip("/")
+
+    checkpoint = args.checkpoint_location or (
+        f"{base_path}/checkpoints/vn_news_stream_etl"
+    )
+
+    kafka_broker = os.getenv("KAFKA_BROKER", "kafka:9092")
+    kafka_topic = os.getenv("KAFKA_TOPIC", "vn_news_raw")
+    max_offsets = os.getenv("KAFKA_MAX_OFFSETS_PER_TRIGGER", "500").strip()
+    trigger_interval = os.getenv("STREAM_TRIGGER_INTERVAL", "10 seconds").strip()
+
+    logger.info(
+        "Streaming ETL base=%s broker=%s topic=%s offsets=%s checkpoint=%s",
+        base_path,
+        kafka_broker,
+        kafka_topic,
+        args.starting_offsets,
+        checkpoint,
+    )
+    spark = spark_session.build_spark_session(
+        "vn-news-streaming-etl", local_mode=local_mode
+    )
+    try:
+        kafka_stream = (
+            spark.readStream.format("kafka")
+            .option("kafka.bootstrap.servers", kafka_broker)
+            .option("subscribe", kafka_topic)
+            .option("startingOffsets", args.starting_offsets)
+            .option("failOnDataLoss", "false")
+            .option("maxOffsetsPerTrigger", max_offsets)
+            .load()
+        )
+        meta_schema = "global_article_id STRING, ingest_mode STRING, crawled_at STRING"
+        ts_udf = transforms.normalize_timestamp_vn_udf()
+        from pyspark.sql import functions as F
+
+        bronze_stream = (
+            kafka_stream.select(
+                F.col("key").cast("string").alias("kafka_key"),
+                F.col("value").cast("string").alias("raw_payload"),
+            )
+            .withColumn("_meta", F.from_json("raw_payload", meta_schema))
+            .select(
+                F.coalesce(
+                    F.nullif(F.trim(F.col("_meta.global_article_id")), F.lit("")),
+                    F.col("kafka_key"),
+                ).alias("global_article_id"),
+                F.col("raw_payload").alias("raw_payload"),
+                F.coalesce(
+                    F.nullif(F.trim(F.col("_meta.ingest_mode")), F.lit("")),
+                    F.lit("unknown"),
+                ).alias("ingest_mode"),
+                F.coalesce(
+                    ts_udf(F.col("_meta.crawled_at")),
+                    F.col("_meta.crawled_at"),
+                    F.lit(""),
+                ).alias("crawled_at"),
+            )
+        )
+
+        process_batch = make_batch_processor(
+            spark,
+            base_path,
+            use_qdrant=not args.no_qdrant,
+            gold_every_batch=bool(args.gold_every_batch),
+            gold_refresh_every=args.gold_refresh_every,
+        )
+
+        writer = (
+            bronze_stream.writeStream.foreachBatch(process_batch)
+            .queryName("vn_news_lakehouse_etl")
+            .option("checkpointLocation", checkpoint)
+        )
+        if args.available_now:
+            writer = writer.trigger(availableNow=True)
+        else:
+            writer = writer.trigger(processingTime=trigger_interval)
+
+        query = writer.start()
+        query.awaitTermination()
+        return 0
+    finally:
+        spark.stop()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
