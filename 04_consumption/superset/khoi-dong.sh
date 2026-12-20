@@ -32,4 +32,9 @@ else
   echo "Chưa có SYNAPSE_SQL_* trong .env, bỏ qua bước khai sẵn kết nối Synapse."
 fi
 
-exec /app/docker/entrypoints/run-server.sh
+# Bản 4.1.1 để lệnh chạy web ở /usr/bin/run-server.sh (bản 6.x thì ở /app/docker/entrypoints/)
+if [ -x /usr/bin/run-server.sh ]; then
+  exec /usr/bin/run-server.sh
+else
+  exec /app/docker/entrypoints/run-server.sh
+fi
