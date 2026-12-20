@@ -76,6 +76,24 @@ services:
     command: ["python", "main.py", "--mode", "rss"]
     restart: unless-stopped
 
+  superset:
+    build: ./04_consumption/superset
+    container_name: lakehouse_superset
+    profiles: ["bi"]
+    ports:
+      - "8088:8088"
+    environment:
+      SUPERSET_SECRET_KEY: ${SUPERSET_SECRET_KEY:-}
+      SUPERSET_ADMIN_USER: ${SUPERSET_ADMIN_USER:-admin}
+      SUPERSET_ADMIN_PASSWORD: ${SUPERSET_ADMIN_PASSWORD:-admin}
+      SUPERSET_ADMIN_EMAIL: ${SUPERSET_ADMIN_EMAIL:-admin@example.com}
+      SUPERSET_CONFIG_PATH: /app/superset_config.py
+      SUPERSET_DATA_DIR: /app/superset_home
+      TZ: Asia/Ho_Chi_Minh
+    volumes:
+      - superset_home:/app/superset_home
+    restart: unless-stopped
+
   spark:
     build: ./02_spark_lakehouse
     container_name: lakehouse_spark
@@ -113,3 +131,4 @@ volumes:
   kafka_data:
   crawler_workspace:
   spark_ivy:
+  superset_home:
