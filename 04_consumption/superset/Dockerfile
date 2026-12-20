@@ -7,6 +7,7 @@ USER root
 RUN python -m pip install --no-cache-dir pymssql && python -c "import pymssql; print('pymssql', pymssql.__version__)"
 
 COPY superset_config.py /app/pythonpath/superset_config.py
+COPY tao_dashboard.py /app/tao_dashboard.py
 COPY khoi-dong.sh /app/khoi-dong.sh
 # Bỏ ký tự CR nếu file bị đổi sang kiểu xuống dòng Windows khi tải về bằng git trên Windows
 RUN sed -i 's/\r$//' /app/khoi-dong.sh && chmod +x /app/khoi-dong.sh
