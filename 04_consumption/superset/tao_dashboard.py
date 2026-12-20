@@ -96,8 +96,9 @@ c2 = bieu_do("Số bài theo chuyên mục", ds_ngay, "pie",
               "show_legend": True, "show_labels": True, "label_type": "key_value", "adhoc_filters": []})
 c3 = bieu_do("Top bài nhiều bình luận", ds_top, "table",
              {"query_mode": "raw",
-              "all_columns": ["engagement_rank", "anh", "source", "title", "comment_total", "reply_total"],
-              "order_by_cols": ['["engagement_rank", true]'], "row_limit": 20,
+              # engagement_rank chỉ là hạng trong từng ngày + chuyên mục, nên xếp toàn bảng theo số bình luận
+              "all_columns": ["anh", "source", "title", "comment_total", "reply_total", "published_date"],
+              "order_by_cols": ['["comment_total", false]', '["reply_total", false]'], "row_limit": 20,
               "allow_render_html": True, "adhoc_filters": []})
 c4 = bieu_do("Từ khóa nổi bật", ds_tu, "word_cloud",
              {"series": "keyword", "metric": tong("tfidf_score", "Điểm TF-IDF"), "row_limit": 60,
