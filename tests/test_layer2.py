@@ -6,13 +6,16 @@ skip nếu host không cài pyspark và chạy đầy đủ trong container lake
 
 from __future__ import annotations
 
+import contextlib
 import importlib.util
 import json
 import sys
 import tempfile
+import types
 import unicodedata
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 SPARK_DIR = ROOT / "02_spark_lakehouse"
@@ -182,6 +185,174 @@ class QdrantPayloadTest(unittest.TestCase):
             qdrant_sync.embedding_text_for("Tiêu đề", "Sapo"),
             "passage: Tiêu đề. Sapo",
         )
+
+
+class _FakeEnumValue:
+    def __init__(self, value: str) -> None:
+        self.value = value
+
+    def __str__(self) -> str:
+        return self.value
+
+
+class _FakeModel:
+    def __init__(self, **kwargs) -> None:
+        for key, value in kwargs.items():
+            setattr(self, key, value)
+
+
+@contextlib.contextmanager
+def _qdrant_models_available():
+    """Dùng qdrant_client thật nếu có; nếu không tạo stub models cho unit test host."""
+    try:
+        import qdrant_client.models  # noqa: F401
+    except ImportError:
+        models = types.ModuleType("qdrant_client.models")
+
+        class Distance:
+            COSINE = _FakeEnumValue("Cosine")
+
+        class ScalarType:
+            INT8 = _FakeEnumValue("int8")
+
+        class PayloadSchemaType:
+            KEYWORD = _FakeEnumValue("keyword")
+
+        class VectorParams(_FakeModel):
+            pass
+
+        class VectorParamsDiff(_FakeModel):
+            pass
+
+        class ScalarQuantization(_FakeModel):
+            pass
+
+        class ScalarQuantizationConfig(_FakeModel):
+            pass
+
+        class HnswConfigDiff(_FakeModel):
+            pass
+
+        models.Distance = Distance
+        models.ScalarType = ScalarType
+        models.PayloadSchemaType = PayloadSchemaType
+        models.VectorParams = VectorParams
+        models.VectorParamsDiff = VectorParamsDiff
+        models.ScalarQuantization = ScalarQuantization
+        models.ScalarQuantizationConfig = ScalarQuantizationConfig
+        models.HnswConfigDiff = HnswConfigDiff
+        package = types.ModuleType("qdrant_client")
+        package.models = models
+        with mock.patch.dict(
+            sys.modules,
+            {"qdrant_client": package, "qdrant_client.models": models},
+        ):
+            yield
+    else:
+        yield
+
+
+def _enum_value(value):
+    return getattr(value, "value", value)
+
+
+class QdrantOptimizationTest(unittest.TestCase):
+    def test_create_new_collection_uses_optimized_config_and_payload_indexes(self) -> None:
+        client = mock.MagicMock()
+        client.collection_exists.return_value = False
+        client.get_collection.return_value.payload_schema = {}
+
+        with _qdrant_models_available():
+            created = qdrant_sync.ensure_collection_optimized(
+                client, "vn-news-lakehouse"
+            )
+
+        self.assertTrue(created)
+        client.update_collection.assert_not_called()
+        self.assertEqual(client.create_collection.call_count, 1)
+        kwargs = client.create_collection.call_args.kwargs
+        self.assertEqual(kwargs["collection_name"], "vn-news-lakehouse")
+
+        vectors = kwargs["vectors_config"]
+        self.assertEqual(vectors.size, 384)
+        self.assertEqual(_enum_value(vectors.distance), "Cosine")
+        self.assertIs(vectors.on_disk, True)
+
+        quantization = kwargs["quantization_config"]
+        self.assertEqual(_enum_value(quantization.scalar.type), "int8")
+        self.assertEqual(quantization.scalar.quantile, 0.99)
+        self.assertIs(quantization.scalar.always_ram, True)
+
+        hnsw = kwargs["hnsw_config"]
+        self.assertIs(hnsw.on_disk, False)
+
+        index_calls = client.create_payload_index.call_args_list
+        self.assertEqual(len(index_calls), 3)
+        indexed_fields = set()
+        for call in index_calls:
+            index_kwargs = call.kwargs
+            indexed_fields.add(index_kwargs["field_name"])
+            self.assertEqual(index_kwargs["collection_name"], "vn-news-lakehouse")
+            self.assertEqual(_enum_value(index_kwargs["field_schema"]), "keyword")
+        self.assertEqual(
+            indexed_fields, {"source", "category_name", "published_date"}
+        )
+
+    def test_existing_collection_updated_without_destructive_calls(self) -> None:
+        client = mock.MagicMock()
+        client.collection_exists.return_value = True
+        # source đã có index -> phải bỏ qua, chỉ tạo 2 index còn lại
+        client.get_collection.return_value.payload_schema = {"source": object()}
+
+        with _qdrant_models_available():
+            created = qdrant_sync.ensure_collection_optimized(
+                client, "vn-news-lakehouse"
+            )
+
+        self.assertFalse(created)
+        client.create_collection.assert_not_called()
+        self.assertFalse(hasattr(client, "delete_collection") and client.delete_collection.called)
+        self.assertEqual(client.update_collection.call_count, 1)
+        kwargs = client.update_collection.call_args.kwargs
+        self.assertEqual(kwargs["collection_name"], "vn-news-lakehouse")
+
+        vectors_config = kwargs["vectors_config"]
+        self.assertIsInstance(vectors_config, dict)
+        self.assertIn("", vectors_config)
+        self.assertIs(vectors_config[""].on_disk, True)
+
+        quantization = kwargs["quantization_config"]
+        self.assertEqual(_enum_value(quantization.scalar.type), "int8")
+        self.assertEqual(quantization.scalar.quantile, 0.99)
+        self.assertIs(quantization.scalar.always_ram, True)
+
+        hnsw = kwargs["hnsw_config"]
+        self.assertIs(hnsw.on_disk, False)
+
+        indexed_fields = {
+            call.kwargs["field_name"]
+            for call in client.create_payload_index.call_args_list
+        }
+        self.assertEqual(indexed_fields, {"category_name", "published_date"})
+
+    def test_existing_payload_index_error_is_ignored_safely(self) -> None:
+        client = mock.MagicMock()
+        client.collection_exists.return_value = False
+        client.get_collection.return_value.payload_schema = {}
+        client.create_payload_index.side_effect = Exception(
+            "Payload index already exists"
+        )
+        with _qdrant_models_available():
+            created = qdrant_sync.ensure_collection_optimized(
+                client, "vn-news-lakehouse"
+            )
+        self.assertTrue(created)
+        self.assertEqual(client.create_payload_index.call_count, 3)
+
+    def test_cli_parser_supports_optimize_collection(self) -> None:
+        args = qdrant_sync.build_parser().parse_args(["--optimize-collection"])
+        self.assertTrue(args.optimize_collection)
+        self.assertIsNone(args.collection)
 
 
 @unittest.skipUnless(HAS_UNDERTHSEA, "underthesea chưa cài trên host")
