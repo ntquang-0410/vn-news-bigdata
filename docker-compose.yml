@@ -90,7 +90,7 @@ services:
       AZURE_STORAGE_KEY: ${AZURE_STORAGE_KEY:-}
       QDRANT_URL: ${QDRANT_URL:-}
       QDRANT_API_KEY: ${QDRANT_API_KEY:-}
-      QDRANT_COLLECTION: vn_news
+      QDRANT_COLLECTION: ${QDRANT_COLLECTION:-vn-news-lakehouse}
     entrypoint: ["/bin/bash"]
     command: ["-c", "sleep infinity"]
     volumes:

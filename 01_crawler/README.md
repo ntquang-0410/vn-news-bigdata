@@ -87,7 +87,7 @@ Thêm vào `.env`:
 
 ```bash
 STORAGE_BACKEND=auto                  # auto -> adls nếu có credentials, ngược lại local mirror
-AZURE_STORAGE_ACCOUNT=stvnnewslakehouse
+AZURE_STORAGE_ACCOUNT=ntquang0410
 AZURE_STORAGE_KEY=...                 # hoặc ADLS_CONNECTION_STRING="..."
 AZURE_STORAGE_CONTAINER=lakehouse
 ADLS_BACKFILL_PREFIX=bronze/backfill

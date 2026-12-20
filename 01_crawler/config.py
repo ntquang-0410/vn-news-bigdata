@@ -95,7 +95,7 @@ COMPACT_SCHEMA_VERSION = _env_int("COMPACT_SCHEMA_VERSION", 1)
 # Layer 4/5 (dùng ở các lớp sau, đọc từ .env)
 QDRANT_URL = _env("QDRANT_URL", "")
 QDRANT_API_KEY = _env("QDRANT_API_KEY", "")
-QDRANT_COLLECTION = _env("QDRANT_COLLECTION", "vn_news")
+QDRANT_COLLECTION = _env("QDRANT_COLLECTION", "vn-news-lakehouse")
 GEMINI_API_KEY = _env("GEMINI_API_KEY", "")
 
 STATE_DB_PATH = _env("STATE_DB_PATH", "/workspace/state/seen_urls.db")
