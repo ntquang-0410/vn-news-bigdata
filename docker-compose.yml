@@ -98,6 +98,34 @@ services:
       - crawler_workspace:/workspace
     restart: unless-stopped
 
+  # LỚP 5 - Apache Superset (BI). Bật riêng: docker compose --profile bi up -d superset
+  superset:
+    build: ./04_consumption/superset
+    image: vn-news-superset:4.1.1-mssql
+    container_name: lakehouse_superset
+    profiles: ["bi"]
+    environment:
+      SUPERSET_SECRET_KEY: ${SUPERSET_SECRET_KEY:-}
+      SUPERSET_ADMIN_PASSWORD: ${SUPERSET_ADMIN_PASSWORD:-}
+      SYNAPSE_SQL_ENDPOINT: ${SYNAPSE_SQL_ENDPOINT:-}
+      SYNAPSE_SQL_DATABASE: ${SYNAPSE_SQL_DATABASE:-vn_news_lakehouse}
+      SYNAPSE_SQL_USER: ${SYNAPSE_SQL_USER:-}
+      SYNAPSE_SQL_PASSWORD: ${SYNAPSE_SQL_PASSWORD:-}
+      SERVER_THREADS_AMOUNT: 8
+    ports:
+      - "127.0.0.1:8088:8088"
+    volumes:
+      - superset_data:/app/superset_home
+    healthcheck:
+      test: ["CMD", "curl", "-sf", "http://127.0.0.1:8088/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 60s
+    mem_limit: 1g
+    restart: unless-stopped
+
 volumes:
   kafka_data:
   crawler_workspace:
+  superset_data:
