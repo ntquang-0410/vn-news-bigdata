@@ -24,6 +24,7 @@ SPARK_DIR = ROOT / "02_spark_lakehouse"
 if str(SPARK_DIR) not in sys.path:
     sys.path.insert(0, str(SPARK_DIR))
 
+import backfill_bronze_to_silver as backfill_job  # noqa: E402
 import lancedb_sync  # noqa: E402
 import qdrant_sync  # noqa: E402
 import transforms  # noqa: E402
@@ -582,6 +583,63 @@ class LanceDBLocalTableTest(unittest.TestCase):
         self.assertTrue(args.stats)
         self.assertTrue(args.build_indexes)
         self.assertEqual(args.vector_index_min_rows, 5)
+
+
+class BackfillGoldOnlyTest(unittest.TestCase):
+    def test_parser_and_source_skip_gold_no_vector_backends(self) -> None:
+        parser = backfill_job.build_parser()
+        args = parser.parse_args(["--source", "vnexpress", "--skip-gold"])
+        self.assertEqual(args.source, "vnexpress")
+        self.assertTrue(args.skip_gold)
+        self.assertFalse(args.gold_only)
+        with mock.patch.dict(os.environ, {"VECTOR_BACKEND": "lancedb"}, clear=False):
+            self.assertEqual(backfill_job.resolve_vector_backends(args), [])
+        gold_args = parser.parse_args(["--gold-only"])
+        self.assertTrue(gold_args.gold_only)
+
+    def test_gold_only_calls_rebuild_without_bronze_read_or_embedding_model(self) -> None:
+        fake_spark = mock.MagicMock()
+        gold_counts = {
+            "daily_metrics": 1,
+            "top_engagement": 1,
+            "tfidf_keywords": 1,
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            with (
+                mock.patch.object(
+                    backfill_job.spark_session,
+                    "build_spark_session",
+                    return_value=fake_spark,
+                ) as build_spark,
+                mock.patch.object(
+                    backfill_job.transforms,
+                    "rebuild_gold_tables",
+                    return_value=gold_counts,
+                ) as rebuild_gold,
+                mock.patch.object(
+                    backfill_job.lancedb_sync, "upsert_articles_to_lancedb"
+                ) as upsert_lance,
+                mock.patch.object(
+                    backfill_job.lancedb_sync, "get_embedding_model"
+                ) as lance_model,
+                mock.patch.object(
+                    backfill_job.qdrant_sync, "sync_articles_df"
+                ) as sync_qdrant,
+                mock.patch.object(
+                    backfill_job.qdrant_sync, "get_embedding_model"
+                ) as qdrant_model,
+            ):
+                rc = backfill_job.main(["--local-path", tmp, "--gold-only"])
+        self.assertEqual(rc, 0)
+        build_spark.assert_called_once()
+        self.assertTrue(build_spark.call_args.kwargs.get("local_mode"))
+        rebuild_gold.assert_called_once_with(fake_spark, str(Path(tmp).resolve()))
+        upsert_lance.assert_not_called()
+        lance_model.assert_not_called()
+        sync_qdrant.assert_not_called()
+        qdrant_model.assert_not_called()
+        self.assertFalse(fake_spark.read.called)
+        fake_spark.stop.assert_called_once()
 
 
 @unittest.skipUnless(HAS_UNDERTHSEA, "underthesea chưa cài trên host")

@@ -2,6 +2,9 @@
 """Job backfill: Bronze Parquet (ADLS Gen2 hoặc local) -> 4 bảng Silver + 3 bảng Gold Delta
 + đồng bộ Vector Serving (LanceDB mặc định trên az://<container>/lancedb, hoặc Qdrant).
 
+Cờ ``--gold-only``: chỉ rebuild 3 bảng Gold từ ``silver/articles`` hiện có, không đọc
+lại Bronze và không khởi tạo embedding model (tiết kiệm RAM khi chạy đợt lớn).
+
 Ví dụ trong container Spark:
     docker exec -it lakehouse_spark spark-submit \\
       --driver-memory 1536m \\
@@ -65,6 +68,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Ghi đè đường dẫn Parquet Bronze (mặc định <base>/bronze/backfill)",
     )
     parser.add_argument(
+        "--path-glob",
+        default="*.parquet",
+        help="Glob lọc tên file Parquet trong bronze path (vd batch_20261221_220628_*.parquet)",
+    )
+    parser.add_argument(
         "--source",
         default=None,
         help="Chỉ đọc 1 nguồn, ví dụ tuoitre (thư mục source=tuoitre)",
@@ -79,6 +87,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--skip-gold",
         action="store_true",
         help="Không tính lại 3 bảng Gold sau khi ghi Silver",
+    )
+    parser.add_argument(
+        "--gold-only",
+        action="store_true",
+        help="Chỉ rebuild 3 bảng Gold từ silver/articles hiện có (không đọc Bronze, không sync vector)",
     )
     parser.add_argument(
         "--sync-vector",
@@ -176,11 +189,24 @@ def main(argv: list[str] | None = None) -> int:
         "vn-news-backfill-bronze-to-silver", local_mode=local_mode
     )
     try:
+        if args.gold_only:
+            logger.info(
+                "Chế độ --gold-only: rebuild Gold từ Silver hiện có tại %s "
+                "(không đọc Bronze, không sync vector)",
+                base_path,
+            )
+            gold_counts = transforms.rebuild_gold_tables(spark, base_path)
+            logger.info(
+                "Đã rebuild Gold: %s", json.dumps(gold_counts, ensure_ascii=False)
+            )
+            logger.info("BACKFILL (gold-only) hoàn tất: base=%s", base_path)
+            return 0
+
         try:
             # recursiveFileLookup tránh suy luận partition 'source' bị trùng với cột trong Parquet
             bronze_df = (
                 spark.read.option("recursiveFileLookup", "true")
-                .option("pathGlobFilter", "*.parquet")
+                .option("pathGlobFilter", args.path_glob or "*.parquet")
                 .parquet(bronze_path)
             )
         except Exception as exc:  # noqa: BLE001

@@ -143,6 +143,12 @@ class SeenStore:
                 found.update(row["article_id"] for row in rows)
         return found
 
+    def all_ids(self) -> set[str]:
+        """Lấy toàn bộ article_id đã ghi nhận (dùng skip-seen khi Packer chạy lại)."""
+        with self._lock:
+            rows = self._conn.execute("SELECT article_id FROM seen_urls").fetchall()
+        return {str(row["article_id"]) for row in rows if row["article_id"]}
+
     def mark(self, record: dict[str, Any], status: str = "done") -> None:
         self.mark_many([record], status=status)
 

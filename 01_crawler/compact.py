@@ -339,16 +339,31 @@ def _read_json(path: Path) -> Any:
         return None
 
 
+_UNSET = object()
+
+
 def compact_from_archive_dir(
     article_dir: str | Path,
     *,
     mode: str = "backfill",
+    bundle: Any = _UNSET,
+    comments: Any = _UNSET,
 ) -> dict[str, Any] | None:
-    """Đọc 1 folder bài đã crawl (USB/Drive) -> payload compact, không cần mạng."""
+    """Đọc 1 folder bài đã crawl (USB/Drive) -> payload compact, không cần mạng.
+
+    Packer có thể truyền sẵn ``bundle``/``comments`` đã đọc 1 lần từ USB để tránh
+    mở lại article.json/comments.json nhiều lần trên kho lớn.
+    """
     d = Path(article_dir)
     # AGENTS.md 5.2: Packer chỉ đọc article.json, comments.json, page.html
-    bundle = _read_json(d / "article.json") or {}
-    comments = _read_json(d / "comments.json") or {}
+    if bundle is _UNSET:
+        bundle = _read_json(d / "article.json") or {}
+    if comments is _UNSET:
+        comments = _read_json(d / "comments.json") or {}
+    if not isinstance(bundle, dict):
+        bundle = {}
+    if not isinstance(comments, dict):
+        comments = {}
 
     url = str((bundle.get("source") or {}).get("url") or "")
     if not url:

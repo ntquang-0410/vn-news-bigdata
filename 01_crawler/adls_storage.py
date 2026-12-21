@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import logging
 import shutil
+import time
 from pathlib import Path
 from typing import Any
 
@@ -103,13 +104,49 @@ class ADLSStorage:
             except Exception:  # noqa: BLE001 - directory có thể đã tồn tại
                 pass
 
+    UPLOAD_CHUNK_SIZE = 8 * 1024 * 1024  # 8 MiB/chunk tránh timeout với file Parquet lớn
+    UPLOAD_ATTEMPTS = 4
+
     def upload_file(self, local_path: str | Path, key: str) -> str:
         key = key.lstrip("/")
         self._ensure_dirs(key)
         file_client = self.fs_client.get_file_client(key)
-        with open(local_path, "rb") as handle:
-            file_client.upload_data(handle, overwrite=True)
-        return f"abfss://{self.filesystem}@{self.account_name}.dfs.core.windows.net/{key}"
+        expected_size = Path(local_path).stat().st_size
+        uri = f"abfss://{self.filesystem}@{self.account_name}.dfs.core.windows.net/{key}"
+        last_exc: Exception | None = None
+        for attempt in range(1, self.UPLOAD_ATTEMPTS + 1):
+            try:
+                with open(local_path, "rb") as handle:
+                    file_client.upload_data(
+                        handle,
+                        length=expected_size,
+                        overwrite=True,
+                        chunk_size=self.UPLOAD_CHUNK_SIZE,
+                        max_concurrency=2,
+                    )
+                props = file_client.get_file_properties()
+                actual_size = int(getattr(props, "size", -1))
+                if actual_size != int(expected_size):
+                    raise IOError(
+                        f"Upload size mismatch {key}: {actual_size} != {expected_size}"
+                    )
+                return uri
+            except Exception as exc:  # noqa: BLE001
+                last_exc = exc
+                logger.warning(
+                    "Upload %s thất bại lần %d/%d (size=%d): %s: %s",
+                    key,
+                    attempt,
+                    self.UPLOAD_ATTEMPTS,
+                    expected_size,
+                    type(exc).__name__,
+                    exc,
+                )
+                if attempt < self.UPLOAD_ATTEMPTS:
+                    time.sleep(min(30, 5 * attempt))
+        raise RuntimeError(
+            f"Upload {key} thất bại sau {self.UPLOAD_ATTEMPTS} lần: {last_exc}"
+        ) from last_exc
 
     def download_file(self, key: str, local_path: str | Path) -> Path:
         target = Path(local_path)

@@ -835,6 +835,22 @@ def _delete_ids_for_children(spark, path: str, ids: list[str]) -> None:
 
     if not ids:
         return
+    try:
+        existing = {
+            str(row[0])
+            for row in spark.read.format("delta")
+            .load(path)
+            .select("global_article_id")
+            .distinct()
+            .collect()
+            if row[0]
+        }
+    except Exception:  # noqa: BLE001
+        existing = None
+    if existing is not None:
+        ids = [gid for gid in ids if gid in existing]
+        if not ids:
+            return
     table = DeltaTable.forPath(spark, path)
     for start in range(0, len(ids), 200):
         chunk = ids[start : start + 200]
@@ -949,7 +965,9 @@ def build_tfidf_keywords_df(spark, articles_df, top_n: int = 10):
         docs.withColumn("tokens", token_udf(F.col("content")))
         .filter(F.size(F.col("tokens")) > 0)
         .select("global_article_id", "published_date", "source", "category_name", "tokens")
-        .persist(StorageLevel.MEMORY_AND_DISK)
+        # Với 20k+ bài, token array rất lớn: persist DISK_ONLY để nhường heap cho
+        # CountVectorizer/IDF và Python worker underthesea (tránh OOM container 3.69 GiB).
+        .persist(StorageLevel.DISK_ONLY)
     )
     if not tokenized.take(1):
         tokenized.unpersist()

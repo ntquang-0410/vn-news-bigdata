@@ -143,7 +143,16 @@ def setup_logging() -> None:
         datefmt="%Y-%m-%d %H:%M:%S",
         stream=sys.stdout,
     )
-    for noisy in ("httpx", "httpcore", "kafka", "botocore", "urllib3"):
+    for noisy in (
+        "httpx",
+        "httpcore",
+        "kafka",
+        "botocore",
+        "urllib3",
+        "azure",
+        "azure.core",
+        "azure.storage",
+    ):
         logging.getLogger(noisy).setLevel(logging.WARNING)
 
 
@@ -450,53 +459,153 @@ async def run_rss(args: argparse.Namespace) -> int:
 
 
 async def run_backfill(args: argparse.Namespace) -> int:
-    """Mode backfill (Packer): archive USB/Drive -> Parquet 1.000 bài/file -> ADLS/local."""
+    """Mode backfill (Packer): archive USB/Drive -> Parquet 1.000 bài/file -> ADLS/local.
+
+    Khi bật ``--skip-seen``: bỏ qua các ``global_article_id`` đã có trong
+    ``--state-db`` (seen_urls.db) và ghi nhận lại ngay sau khi upload từng batch
+    thành công, nhờ vậy chạy lại nhiều đợt không bị đóng gói/upload trùng.
+    """
     input_dir = getattr(args, "input", BACKFILL_INPUT_DIR) or BACKFILL_INPUT_DIR
     batch_size = max(1, int(getattr(args, "batch_size", BACKFILL_BATCH_SIZE_DEFAULT) or 1000))
     sources = set(parse_sources(args.sources))
+    skip_seen = bool(getattr(args, "skip_seen", False))
+    dry_run = bool(getattr(args, "dry_run", False))
     logger.info(
-        "=== MODE BACKFILL (PACKER) === input=%s batch_size=%d limit=%d storage_backend=%s cache=%s",
+        "=== MODE BACKFILL (PACKER) === input=%s batch_size=%d limit=%d per_source_limit=%d "
+        "skip_seen=%s state_db=%s storage_backend=%s cache=%s",
         input_dir,
         batch_size,
         int(getattr(args, "limit", 0) or 0),
+        int(getattr(args, "per_source_limit", 0) or 0),
+        skip_seen,
+        args.state_db,
         getattr(args, "storage_backend", STORAGE_BACKEND),
         args.cache_dir,
     )
     storage = create_lake_storage(getattr(args, "storage_backend", None))
     prefix = backfill_prefix_for(storage)
     logger.info("Storage đích: %s | prefix=%s", storage.describe(), prefix)
-    batches = pack_archive(
-        input_dir,
-        args.cache_dir,
-        batch_size=batch_size,
-        limit=int(getattr(args, "limit", 0) or 0),
-        sources=sources,
-        key_prefix=prefix,
-    )
-    if not batches:
-        logger.error("Không tìm thấy bài hợp lệ trong archive %s", input_dir)
-        return 1
+    seen_store = SeenStore(args.state_db) if skip_seen else None
     uploaded = 0
     total_bytes = 0
-    for batch in batches:
-        if getattr(args, "dry_run", False):
+    files_uploaded = 0
+    upload_started = time.monotonic()
+
+    from queue import Queue
+    from threading import Thread
+
+    upload_queue: Queue = Queue()
+    upload_errors: list[BaseException] = []
+
+    def upload_batch(batch: dict[str, Any]) -> None:
+        nonlocal uploaded, total_bytes, files_uploaded
+        if dry_run:
             uri = f"dry-run:{batch['key']}"
         else:
             uri = storage.upload_file(batch["local_path"], batch["key"])
+            if seen_store is not None:
+                seen_store.mark_many(batch.get("seen_records") or [])
+            try:
+                Path(batch["local_path"]).unlink()
+            except OSError:
+                pass
         batch["uri"] = uri
         uploaded += int(batch["count"])
         total_bytes += int(batch["bytes"])
+        files_uploaded += 1
+        elapsed = max(0.01, time.monotonic() - upload_started)
         logger.info(
-            "Upload Packer batch #%d: %d bài | %.1f KB | %s",
+            "Upload Packer batch #%d [%s]: %d bài | %.1f KB | tổng %.1f MB (%.2f MB/s) | %s",
             batch["batch_idx"],
+            batch["source"],
             batch["count"],
             batch["bytes"] / 1024,
+            total_bytes / 1024 / 1024,
+            total_bytes / 1024 / 1024 / elapsed,
             uri,
         )
+
+    def upload_worker() -> None:
+        while True:
+            batch = upload_queue.get()
+            try:
+                if batch is None:
+                    return
+                if upload_errors:
+                    try:
+                        Path(batch["local_path"]).unlink()
+                    except OSError:
+                        pass
+                    continue
+                try:
+                    upload_batch(batch)
+                except BaseException as exc:  # noqa: BLE001
+                    upload_errors.append(exc)
+                    logger.exception(
+                        "Upload Packer batch #%d [%s] thất bại: %s",
+                        batch.get("batch_idx"),
+                        batch.get("source"),
+                        exc,
+                    )
+            finally:
+                upload_queue.task_done()
+
+    def handle_batch(batch: dict[str, Any]) -> None:
+        if upload_errors:
+            try:
+                Path(batch["local_path"]).unlink()
+            except OSError:
+                pass
+            raise RuntimeError(
+                f"Upload batch trước đó thất bại: {upload_errors[0]}"
+            ) from upload_errors[0]
+        upload_queue.put(batch)
+
+    worker = Thread(target=upload_worker, name="packer-upload", daemon=True)
+    worker.start()
+    pack_exc: BaseException | None = None
+    batches: list[dict[str, Any]] = []
+    try:
+        try:
+            batches = pack_archive(
+                input_dir,
+                args.cache_dir,
+                batch_size=batch_size,
+                limit=int(getattr(args, "limit", 0) or 0),
+                per_source_limit=int(getattr(args, "per_source_limit", 0) or 0),
+                sources=sources,
+                key_prefix=prefix,
+                seen_store=seen_store,
+                skip_seen=skip_seen,
+                batch_sink=handle_batch,
+            )
+        except BaseException as exc:  # noqa: BLE001
+            pack_exc = exc
+    finally:
+        upload_queue.put(None)
+        upload_queue.join()
+        worker.join(timeout=120)
+        if seen_store is not None:
+            seen_store.close()
+    if pack_exc is not None:
+        raise pack_exc
+    if upload_errors:
+        raise RuntimeError(
+            f"Upload thất bại sau {files_uploaded} batch: {upload_errors[0]}"
+        ) from upload_errors[0]
+    if not batches:
+        if skip_seen:
+            logger.info(
+                "Không còn bài mới cần đóng gói: toàn bộ đã có trong seen_urls.db (%s)",
+                args.state_db,
+            )
+            return 0
+        logger.error("Không tìm thấy bài hợp lệ trong archive %s", input_dir)
+        return 1
     logger.info(
         "BACKFILL/PACKER hoàn tất: %d bài -> %d file Parquet | %.1f MB | %s",
         uploaded,
-        len(batches),
+        files_uploaded,
         total_bytes / 1024 / 1024,
         storage.describe(),
     )
@@ -770,7 +879,18 @@ def build_parser() -> argparse.ArgumentParser:
         "--limit",
         type=int,
         default=0,
-        help="Giới hạn số bài đóng gói (0 = tất cả)",
+        help="Giới hạn tổng số bài đóng gói sau khi lọc nguồn (0 = tất cả)",
+    )
+    backfill.add_argument(
+        "--per-source-limit",
+        type=int,
+        default=0,
+        help="Giới hạn số bài tối đa cho mỗi đầu báo để chia đều khi kho có nhiều nguồn (0 = không giới hạn)",
+    )
+    backfill.add_argument(
+        "--skip-seen",
+        action="store_true",
+        help="Bỏ qua bài đã có trong --state-db (seen_urls.db) và ghi nhận sau khi upload thành công",
     )
     backfill.add_argument(
         "--batch-size",

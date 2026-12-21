@@ -189,6 +189,134 @@ class CompactPayloadTest(unittest.TestCase):
 
 
 class PackerStorageTest(unittest.TestCase):
+    def test_pack_archive_per_source_limit_balances_sources_before_limit(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            archive = base / "VN_News"
+            cache = base / "cache"
+            archive.mkdir()
+            # Tên folder tuoitre đứng trước vnexpress theo thứ tự sorted()
+            for aid in ("10000000000000001", "10000000000000002", "10000000000000003"):
+                write_archive_article(archive, aid, source="tuoitre")
+            for aid in ("5155001", "5155002", "5155003"):
+                write_archive_article(archive, aid, source="vnexpress")
+            batches = pack_archive(
+                archive,
+                cache,
+                batch_size=10,
+                limit=4,
+                per_source_limit=2,
+                run_ts="20261221_000000",
+                key_prefix="bronze/backfill",
+            )
+            counts = {b["source"]: b["count"] for b in batches}
+            self.assertEqual(counts, {"tuoitre": 2, "vnexpress": 2})
+            self.assertEqual(sum(counts.values()), 4)
+            for batch in batches:
+                table = pq.read_table(batch["local_path"])
+                gids = table.column("global_article_id").to_pylist()
+                self.assertTrue(all(g.startswith(batch["source"] + "_") for g in gids))
+
+    def test_pack_archive_skip_seen_and_streaming_batch_sink(self) -> None:
+        from crawler.storage import SeenStore
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            archive = base / "VN_News"
+            cache = base / "cache"
+            archive.mkdir()
+            for aid in ("5157001", "5157002", "5157003", "5157004"):
+                write_archive_article(archive, aid, source="vnexpress")
+            store = SeenStore(base / "seen_urls.db")
+            try:
+                store.mark_many(
+                    [
+                        {
+                            "global_article_id": "vnexpress_5157001",
+                            "url": "https://vnexpress.net/bai-viet-5157001.html",
+                            "source": "vnexpress",
+                            "ingest_mode": "backfill",
+                            "title": "old",
+                        },
+                        {
+                            "global_article_id": "vnexpress_5157002",
+                            "url": "https://vnexpress.net/bai-viet-5157002.html",
+                            "source": "vnexpress",
+                            "ingest_mode": "backfill",
+                            "title": "old2",
+                        },
+                    ]
+                )
+                self.assertIn("vnexpress_5157001", store.all_ids())
+                uploaded: list[dict] = []
+                batches = pack_archive(
+                    archive,
+                    cache,
+                    batch_size=1,
+                    run_ts="20261221_010000",
+                    key_prefix="bronze/backfill",
+                    seen_store=store,
+                    skip_seen=True,
+                    batch_sink=lambda batch: (
+                        uploaded.append(batch),
+                        store.mark_many(batch.get("seen_records") or []),
+                        Path(batch["local_path"]).unlink(),
+                    ),
+                )
+                gids = sorted(
+                    rec["global_article_id"]
+                    for b in uploaded
+                    for rec in b.get("seen_records") or []
+                )
+                self.assertEqual(len(batches), 2)
+                self.assertEqual(
+                    gids,
+                    ["vnexpress_5157003", "vnexpress_5157004"],
+                )
+                self.assertEqual(len(uploaded), 2)
+                self.assertEqual(store.count(), 4)
+                self.assertTrue(all(not Path(b["local_path"]).exists() for b in uploaded))
+                # Chạy lại cùng seen store: không còn bài mới
+                self.assertEqual(
+                    pack_archive(
+                        archive,
+                        cache,
+                        batch_size=1,
+                        run_ts="20261221_010001",
+                        key_prefix="bronze/backfill",
+                        seen_store=store,
+                        skip_seen=True,
+                    ),
+                    [],
+                )
+            finally:
+                store.close()
+
+    def test_discover_archive_article_dirs_flat_and_nested_fallback(self) -> None:
+        from crawler.packer import discover_archive_article_dirs
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            flat = base / "flat"
+            flat.mkdir()
+            write_archive_article(flat, "5156001")
+            (flat / "categories").mkdir()
+            self.assertEqual(
+                [p.name for p in discover_archive_article_dirs(flat)],
+                ["5156001_bai-viet-5156001"],
+            )
+            self.assertEqual(
+                len(discover_archive_article_dirs(flat, limit=1)), 1
+            )
+
+            nested = base / "nested"
+            (nested / "tuoitre").mkdir(parents=True)
+            write_archive_article(nested / "tuoitre", "10000000000000001", source="tuoitre")
+            self.assertEqual(
+                [p.name for p in discover_archive_article_dirs(nested)],
+                ["10000000000000001_bai-viet-10000000000000001"],
+            )
+
     def test_pack_archive_creates_one_parquet_per_1000_style_batch(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
@@ -264,6 +392,18 @@ class PackerStorageTest(unittest.TestCase):
         self.assertEqual(args2.mode, "backfill")
         self.assertEqual(args2.input, "/data/VN_News")
         self.assertEqual(args2.batch_size, 1000)
+        args3 = parser.parse_args([
+            "--mode", "backfill", "--limit", "10000", "--per-source-limit", "5000",
+        ])
+        self.assertEqual(args3.limit, 10000)
+        self.assertEqual(args3.per_source_limit, 5000)
+        self.assertFalse(args3.skip_seen)
+        args4 = parser.parse_args([
+            "--mode", "backfill", "--limit", "50000", "--skip-seen",
+            "--state-db", "state/seen_urls.db",
+        ])
+        self.assertTrue(args4.skip_seen)
+        self.assertEqual(args4.state_db, "state/seen_urls.db")
         self.assertEqual(args2.storage_backend, "local")
         self.assertIn("replay", parser._option_string_actions["--mode"].choices)
 
