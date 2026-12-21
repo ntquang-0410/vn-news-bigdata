@@ -7,6 +7,8 @@ import importlib.util
 import json
 import os
 import sys
+import tempfile
+import time
 import types
 import unittest
 from pathlib import Path
@@ -16,9 +18,12 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parent.parent
 STREAMLIT_DIR = ROOT / "04_consumption" / "streamlit_rag"
 SUPERSET_DIR = ROOT / "04_consumption" / "superset"
-if str(STREAMLIT_DIR) not in sys.path:
-    sys.path.insert(0, str(STREAMLIT_DIR))
+SPARK_DIR = ROOT / "02_spark_lakehouse"
+for extra_path in (STREAMLIT_DIR, SPARK_DIR):
+    if str(extra_path) not in sys.path:
+        sys.path.insert(0, str(extra_path))
 
+import lancedb_sync  # noqa: E402
 import rag_core  # noqa: E402
 
 
@@ -337,6 +342,271 @@ class RagCoreTest(unittest.TestCase):
         )
 
 
+class LanceDBRagTest(unittest.TestCase):
+    ARTICLES = [
+        {
+            "global_article_id": "vnexpress_5155533",
+            "title": "Thầy cô bối rối chạy theo minh chứng KPI",
+            "sapo": "Giáo viên TP HCM lo lắng vì KPI.",
+            "text": "Giáo viên TP HCM bối rối vì KPI đánh giá mới. Học sinh cũng quan tâm.",
+            "source": "vnexpress",
+            "category_name": "Giáo dục",
+            "published_date": "2026-12-14",
+            "canonical_url": "https://vnexpress.net/a-5155533.html",
+            "thumbnail_url": "https://cdn.example/thumb.jpg",
+            "comment_total": 56,
+        },
+        {
+            "global_article_id": "tuoitre_100",
+            "title": "Thị trường xe điện bùng nổ",
+            "sapo": "Xe điện tăng trưởng mạnh.",
+            "text": "Thị trường xe ô tô điện tại Việt Nam tăng trưởng mạnh mẽ trong năm 2026.",
+            "source": "tuoitre",
+            "category_name": "Thị trường xe",
+            "published_date": "2026-12-15",
+            "canonical_url": "https://tuoitre.vn/b.htm",
+            "thumbnail_url": "",
+            "comment_total": 10,
+        },
+    ]
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory(prefix="rag_lancedb_")
+        self.addCleanup(self._tmp.cleanup)
+        self.local_path = self._tmp.name
+        self.embedder = _BowFakeEmbedder()
+        self.written = lancedb_sync.upsert_articles_to_lancedb(
+            self.ARTICLES,
+            "vn_news_chunks",
+            local_path=self.local_path,
+            embedder=self.embedder,
+            chunk_size=220,
+            chunk_overlap=40,
+            embed_batch_size=4,
+            upsert_batch_size=2,
+        )
+        self.db = lancedb_sync.connect_lancedb(local_path=self.local_path)
+        self.table = self.db.open_table("vn_news_chunks")
+        lancedb_sync.ensure_lancedb_indexes(self.table)
+        self.config = {
+            "vector_backend": "lancedb",
+            "lancedb_uri": "az://lakehouse/lancedb",
+            "lancedb_table": "vn_news_chunks",
+        }
+
+    def test_filter_sql_validation_and_escaping(self) -> None:
+        sql = rag_core.build_lancedb_filter_sql(
+            source="vnexpress",
+            category_name="Giáo dục",
+            start_date="2026-12-01",
+            end_date="2026-12-31",
+        )
+        self.assertEqual(
+            sql,
+            "source = 'vnexpress' AND category_name = 'Giáo dục' "
+            "AND published_date >= '2026-12-01' AND published_date <= '2026-12-31'",
+        )
+        self.assertEqual(rag_core.escape_lancedb_literal("O'Brien"), "O''Brien")
+        self.assertIn("source = 'O''Brien'", rag_core.build_lancedb_filter_sql(source="O'Brien"))
+        self.assertIsNone(rag_core.build_lancedb_filter_sql(source="Tất cả"))
+        for bad_source in (
+            "vnexpress' OR 1=1",
+            "vnexpress; DROP TABLE vn_news_chunks",
+            "vnexpress -- comment",
+            "vnexpress /* comment */",
+            'vnexpress" OR "1"="1',
+        ):
+            with self.assertRaises(ValueError, msg=bad_source):
+                rag_core.build_lancedb_filter_sql(source=bad_source)
+        for bad_date in ("2026-13-99", "not-a-date", "2026/12/01", "2026-12-01' OR 1=1"):
+            with self.assertRaises(ValueError, msg=bad_date):
+                rag_core.build_lancedb_filter_sql(start_date=bad_date)
+
+    def test_three_search_modes_on_local_lancedb(self) -> None:
+        vector_results = rag_core.search_lancedb_chunks(
+            "KPI giáo viên TP HCM",
+            table=self.table,
+            config=self.config,
+            search_mode="vector",
+            embedder=self.embedder,
+            top_k=3,
+        )
+        self.assertTrue(vector_results)
+        top = vector_results[0]
+        self.assertEqual(top["search_mode"], "vector")
+        self.assertEqual(top["score_type"], "cosine")
+        self.assertIn("KPI", top["chunk_text"] or top["title"])
+        self.assertIn("chunk_id", top)
+        self.assertIn("chunk_text", top)
+        self.assertIn(top["chunk_text"], rag_core.build_rag_messages("q", vector_results)[1]["content"])
+
+        fts_results = rag_core.search_lancedb_chunks(
+            "xe điện",
+            table=self.table,
+            config=self.config,
+            search_mode="fts",
+            embedder=self.embedder,
+            top_k=3,
+        )
+        self.assertTrue(fts_results)
+        self.assertEqual(fts_results[0]["search_mode"], "fts")
+        self.assertEqual(fts_results[0]["score_type"], "bm25")
+        self.assertEqual(fts_results[0]["global_article_id"], "tuoitre_100")
+        self.assertGreater(fts_results[0]["score"], 0)
+
+        hybrid_results = rag_core.search_lancedb_chunks(
+            "KPI giáo viên",
+            table=self.table,
+            config=self.config,
+            search_mode="hybrid",
+            embedder=self.embedder,
+            top_k=3,
+        )
+        self.assertTrue(hybrid_results)
+        self.assertEqual(hybrid_results[0]["search_mode"], "hybrid")
+        self.assertEqual(hybrid_results[0]["score_type"], "relevance")
+        self.assertEqual(hybrid_results[0]["global_article_id"], "vnexpress_5155533")
+
+    def test_metadata_filters_source_category_date(self) -> None:
+        filtered = rag_core.search_lancedb_chunks(
+            "KPI",
+            table=self.table,
+            config=self.config,
+            search_mode="fts",
+            source="vnexpress",
+            category_name="Giáo dục",
+            start_date="2026-12-01",
+            end_date="2026-12-31",
+        )
+        self.assertTrue(filtered)
+        self.assertTrue(
+            all(row["global_article_id"] == "vnexpress_5155533" for row in filtered)
+        )
+        empty = rag_core.search_lancedb_chunks(
+            "KPI",
+            table=self.table,
+            config=self.config,
+            search_mode="fts",
+            source="tuoitre",
+        )
+        self.assertEqual(empty, [])
+        with self.assertRaises(ValueError):
+            rag_core.search_lancedb_chunks(
+                "KPI",
+                table=self.table,
+                config=self.config,
+                search_mode="fts",
+                source="vnexpress' OR 1=1",
+            )
+
+    def test_semantic_search_dispatches_to_lancedb_and_rag_query_timings(self) -> None:
+        results = rag_core.semantic_search(
+            "KPI giáo viên",
+            backend="lancedb",
+            local_path=self.local_path,
+            table_name="vn_news_chunks",
+            config=self.config,
+            search_mode="hybrid",
+            embedder=self.embedder,
+            top_k=2,
+        )
+        self.assertTrue(results)
+        self.assertIn("chunk_text", results[0])
+
+        captured = {}
+
+        def create(**kwargs):
+            captured.update(kwargs)
+            return SimpleNamespace(
+                choices=[
+                    SimpleNamespace(
+                        message=SimpleNamespace(content="Theo [1], giáo viên gặp khó vì KPI.")
+                    )
+                ]
+            )
+
+        fake_llm = SimpleNamespace(
+            chat=SimpleNamespace(completions=SimpleNamespace(create=create))
+        )
+        result = rag_core.rag_query(
+            "Giáo viên TP HCM gặp khó gì?",
+            table=self.table,
+            config=self.config,
+            search_mode="hybrid",
+            embedder=self.embedder,
+            top_k=3,
+            llm_model="Qwen4-35B-A3B",
+            llm_client=fake_llm,
+            llm_settings={
+                "provider": "amd",
+                "api_key": "k",
+                "base_url": "https://api.tokenlab.amd.com/v1",
+                "model": "Qwen4-35B-A3B",
+            },
+        )
+        self.assertIn("[1]", result["answer"])
+        self.assertTrue(result["chunks"])
+        self.assertIsInstance(result["retrieval_ms"], float)
+        self.assertGreaterEqual(result["retrieval_ms"], 0.0)
+        self.assertGreaterEqual(result["llm_ms"], 0.0)
+        self.assertIn("chunk_text", result["chunks"][0])
+        self.assertEqual(captured["model"], "Qwen4-35B-A3B")
+        user_prompt = captured["messages"][1]["content"]
+        self.assertIn("LanceDB", user_prompt)
+        self.assertIn(result["chunks"][0]["chunk_text"], user_prompt)
+
+    def test_lancedb_health_and_facets(self) -> None:
+        health = rag_core.get_lancedb_health(
+            local_path=self.local_path,
+            table_name="vn_news_chunks",
+            config=self.config,
+        )
+        self.assertTrue(health["exists"])
+        self.assertEqual(health["backend"], "lancedb")
+        self.assertEqual(health["total_chunks"], self.written)
+        self.assertEqual(health["unique_articles"], 2)
+        self.assertTrue(health["fts_index"])
+        self.assertFalse(health["vector_index"])
+        self.assertIn("chunk_text", health["schema_columns"])
+        self.assertIn("vector", health["schema_columns"])
+        self.assertEqual(
+            rag_core.get_lancedb_facet_values(self.table, "source"),
+            ["tuoitre", "vnexpress"],
+        )
+
+    def test_lancedb_defaults_from_config(self) -> None:
+        with mock.patch.dict(
+            os.environ,
+            {
+                "VECTOR_BACKEND": "",
+                "LANCEDB_URI": "",
+                "LANCEDB_TABLE": "",
+                "AZURE_STORAGE_CONTAINER": "lakehouse",
+            },
+            clear=False,
+        ):
+            cfg = rag_core.get_config()
+        self.assertEqual(cfg["vector_backend"], "lancedb")
+        self.assertEqual(cfg["lancedb_uri"], "az://lakehouse/lancedb")
+        self.assertEqual(cfg["lancedb_table"], "vn_news_chunks")
+
+
+class _BowFakeEmbedder:
+    def encode(self, texts, **kwargs):
+        out = []
+        for text in texts:
+            lowered = str(text).lower()
+            vec = [0.0] * 384
+            if any(token in lowered for token in ("kpi", "giáo viên", "giáo dục")):
+                vec[0] = 1.0
+            elif any(token in lowered for token in ("xe", "ô tô", "điện")):
+                vec[1] = 1.0
+            else:
+                vec[2] = 1.0
+            out.append(vec)
+        return out
+
+
 class SupersetConfigTest(unittest.TestCase):
     def _load_config(self):
         spec = importlib.util.spec_from_file_location(
@@ -401,6 +671,9 @@ class SupersetConfigTest(unittest.TestCase):
             "sentence-transformers",
             "openai",
             "python-dotenv",
+            "lancedb",
+            "pyarrow",
+            "tantivy",
         ):
             self.assertIn(package, requirements)
         env_example = (ROOT / ".env.example").read_text(encoding="utf-8")
@@ -408,6 +681,9 @@ class SupersetConfigTest(unittest.TestCase):
             "AMD_BASE_URL=",
             "AMD_API_KEY=",
             "AMD_DEFAULT_MODEL=Qwen4-35B-A3B",
+            "VECTOR_BACKEND=lancedb",
+            "LANCEDB_URI=az://lakehouse/lancedb",
+            "LANCEDB_TABLE=vn_news_chunks",
         ):
             self.assertIn(key, env_example)
 
@@ -426,6 +702,13 @@ class SupersetConfigTest(unittest.TestCase):
             "comment_total",
             "canonical_url",
             "points_count",
+            "SEARCH_MODE_LABELS",
+            "Chế độ tìm kiếm",
+            "chunk_text",
+            "latency-bar",
+            "rag_query",
+            "LanceDB",
+            "get_lancedb_health",
         ):
             self.assertIn(text, app_source)
 
@@ -437,6 +720,63 @@ class SupersetConfigTest(unittest.TestCase):
             )
         )
         self.assertEqual(notebook["nbformat"], 4)
+
+
+class StreamlitUIDarkModeTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.config_path = ROOT / ".streamlit" / "config.toml"
+        self.app_source = (STREAMLIT_DIR / "app_rag.py").read_text(encoding="utf-8")
+        self.app_lower = self.app_source.lower()
+
+    def test_streamlit_theme_config_has_light_dark_and_semantic_colors(self) -> None:
+        import tomllib
+
+        self.assertTrue(self.config_path.is_file())
+        cfg = tomllib.loads(self.config_path.read_text(encoding="utf-8"))
+        theme = cfg["theme"]
+        self.assertIn("light", theme)
+        self.assertIn("dark", theme)
+        self.assertEqual(theme["light"]["primaryColor"], "#4F46E5")
+        self.assertEqual(theme["dark"]["primaryColor"], "#6366F1")
+        self.assertEqual(theme["light"]["greenColor"], "#10B981")
+        self.assertEqual(theme["light"]["yellowColor"], "#F59E0B")
+        self.assertEqual(theme["light"]["blueColor"], "#0EA5E9")
+        raw = self.config_path.read_text(encoding="utf-8")
+        self.assertNotIn("#FF4B4B", raw)
+        self.assertNotIn("#ff4b4b", raw.lower())
+
+    def test_css_uses_streamlit_variables_and_no_hardcoded_white_black(self) -> None:
+        self.assertIn("var(--background-color", self.app_source)
+        self.assertIn("var(--secondary-background-color", self.app_source)
+        self.assertIn("var(--text-color", self.app_source)
+        for forbidden in ("#ffffff", "#000000", "#fff", "#000", "white", "black"):
+            self.assertNotIn(forbidden, self.app_lower)
+        self.assertEqual(self.app_source.count("!important"), 0)
+        self.assertIn("!important", " ") if False else None
+        # Semantic palette + modern visual elements
+        for token in (
+            "#6366F1",
+            "#06B6D4",
+            "#10B981",
+            "#F59E0B",
+            "#0EA5E9",
+            "linear-gradient",
+            "citation-card",
+            "aspect-ratio: 16 / 9",
+            "translateY(-2px)",
+            "kpi-card",
+            "status-dot",
+            "type=\"primary\"",
+            "st.form_submit_button",
+        ):
+            self.assertIn(token, self.app_source)
+
+    def test_sidebar_groups_and_compact_llm_badge(self) -> None:
+        for section in ("Model", "Nguồn & Chuyên mục", "Thời gian", "Tham số RAG"):
+            self.assertIn(section, self.app_source)
+        self.assertIn("llm-badge", self.app_source)
+        self.assertIn("status-dot-green", self.app_source)
+        self.assertNotIn("st.sidebar.success(", self.app_source)
 
 
 if __name__ == "__main__":

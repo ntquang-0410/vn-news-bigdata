@@ -7,8 +7,10 @@ skip nếu host không cài pyspark và chạy đầy đủ trong container lake
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import importlib.util
 import json
+import os
 import sys
 import tempfile
 import types
@@ -22,6 +24,7 @@ SPARK_DIR = ROOT / "02_spark_lakehouse"
 if str(SPARK_DIR) not in sys.path:
     sys.path.insert(0, str(SPARK_DIR))
 
+import lancedb_sync  # noqa: E402
 import qdrant_sync  # noqa: E402
 import transforms  # noqa: E402
 
@@ -353,6 +356,232 @@ class QdrantOptimizationTest(unittest.TestCase):
         args = qdrant_sync.build_parser().parse_args(["--optimize-collection"])
         self.assertTrue(args.optimize_collection)
         self.assertIsNone(args.collection)
+
+
+class _LanceFakeEmbedder:
+    def __init__(self) -> None:
+        self.calls: list[list[str]] = []
+
+    def encode(self, texts, **kwargs):
+        items = list(texts)
+        self.calls.append(items)
+        vectors = []
+        for text in items:
+            lowered = str(text).lower()
+            if any(token in lowered for token in ("kpi", "giáo viên", "giáo dục")):
+                vec = [0.0] * 384
+                vec[0] = 1.0
+            elif any(token in lowered for token in ("xe", "ô tô", "điện")):
+                vec = [0.0] * 384
+                vec[1] = 1.0
+            else:
+                digest = hashlib.sha256(str(text).encode("utf-8")).digest()
+                vec = [((digest[i % 32] - 128) / 128.0) for i in range(384)]
+            vectors.append(vec)
+        return vectors
+
+
+class LanceDBChunkTest(unittest.TestCase):
+    def test_chunk_vietnamese_nfc_overlap_and_no_content_loss(self) -> None:
+        title = unicodedata.normalize("NFD", "Thầy cô bối rối chạy theo KPI")
+        sapo = "Giáo viên TP HCM lo lắng vì KPI."
+        paragraph = "Giáo dục Việt Nam cần đổi mới toàn diện và minh bạch. " * 30
+        text = "Đoạn mở đầu về giáo viên.\n\n" + paragraph
+        chunks = lancedb_sync.chunk_article_text(
+            title,
+            sapo,
+            text,
+            chunk_size=240,
+            chunk_overlap=50,
+            global_article_id="vnexpress_5155533",
+            category_name="Giáo dục",
+        )
+        self.assertGreater(len(chunks), 2)
+        self.assertEqual(chunks[0]["chunk_id"], "vnexpress_5155533_c000")
+        self.assertEqual(chunks[0]["chunk_index"], 0)
+        self.assertEqual(chunks[-1]["chunk_id"], f"vnexpress_5155533_c{len(chunks)-1:03d}")
+        for idx, chunk in enumerate(chunks):
+            self.assertEqual(chunk["chunk_id"], f"vnexpress_5155533_c{idx:03d}")
+            self.assertEqual(chunk["chunk_index"], idx)
+            self.assertLessEqual(len(chunk["chunk_text"]), 240)
+            self.assertTrue(unicodedata.is_normalized("NFC", chunk["chunk_text"]))
+            self.assertTrue(unicodedata.is_normalized("NFC", chunk["embedding_text"]))
+            self.assertTrue(
+                chunk["embedding_text"].startswith(
+                    "passage: [Giáo dục] Thầy cô bối rối chạy theo KPI. "
+                )
+            )
+        # Không mất nội dung: mọi từ của văn bản nguồn đều xuất hiện trong các chunk
+        source_words = set(text.split())
+        chunk_words = set(" ".join(chunk["chunk_text"] for chunk in chunks).split())
+        self.assertTrue(source_words.issubset(chunk_words))
+        # Có overlap giữa chunk trước và chunk sau
+        overlap_found = False
+        for prev, nxt in zip(chunks, chunks[1:]):
+            prev_words = set(prev["chunk_text"].split())
+            next_words = set(nxt["chunk_text"].split())
+            if prev_words & next_words:
+                overlap_found = True
+                break
+        self.assertTrue(overlap_found)
+
+    def test_chunk_fallbacks_text_empty_sapo_title(self) -> None:
+        chunks = lancedb_sync.chunk_article_text(
+            "Tiêu đề gốc",
+            "Sapo dự phòng",
+            "   ",
+            global_article_id="vnexpress_1",
+            category_name="Thời sự",
+        )
+        self.assertEqual(len(chunks), 1)
+        self.assertEqual(chunks[0]["chunk_text"], "Sapo dự phòng")
+        self.assertIn("passage: [Thời sự] Tiêu đề gốc. Sapo dự phòng", chunks[0]["embedding_text"])
+
+        chunks_title = lancedb_sync.chunk_article_text(
+            "Chỉ có tiêu đề", "", "", global_article_id="vnexpress_2"
+        )
+        self.assertEqual(len(chunks_title), 1)
+        self.assertEqual(chunks_title[0]["chunk_text"], "Chỉ có tiêu đề")
+
+        chunks_empty = lancedb_sync.chunk_article_text("", "", "", global_article_id="vnexpress_3")
+        self.assertEqual(len(chunks_empty), 1)
+        self.assertEqual(chunks_empty[0]["chunk_id"], "vnexpress_3_c000")
+
+
+class LanceDBLocalTableTest(unittest.TestCase):
+    ARTICLES = [
+        {
+            "global_article_id": "vnexpress_5155533",
+            "title": "Thầy cô bối rối chạy theo minh chứng KPI",
+            "sapo": "Giáo viên TP HCM lo lắng vì KPI.",
+            "text": "Giáo viên TP HCM bối rối vì KPI đánh giá mới. Học sinh cũng quan tâm.",
+            "source": "vnexpress",
+            "category_name": "Giáo dục",
+            "published_date": "2026-12-14",
+            "canonical_url": "https://vnexpress.net/a-5155533.html",
+            "thumbnail_url": "https://cdn.example/thumb.jpg",
+            "comment_total": 56,
+        },
+        {
+            "global_article_id": "tuoitre_100",
+            "title": "Thị trường xe điện bùng nổ",
+            "sapo": "Xe điện tăng trưởng mạnh.",
+            "text": "Thị trường xe ô tô điện tại Việt Nam tăng trưởng mạnh mẽ trong năm 2026.",
+            "source": "tuoitre",
+            "category_name": "Thị trường xe",
+            "published_date": "2026-12-15",
+            "canonical_url": "https://tuoitre.vn/b.htm",
+            "thumbnail_url": "",
+            "comment_total": 10,
+        },
+    ]
+
+    def test_upsert_merge_insert_idempotent_and_stats(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            embedder = _LanceFakeEmbedder()
+            n1 = lancedb_sync.upsert_articles_to_lancedb(
+                self.ARTICLES,
+                "vn_news_chunks",
+                local_path=tmp,
+                embedder=embedder,
+                embed_batch_size=2,
+                upsert_batch_size=2,
+            )
+            n2 = lancedb_sync.upsert_articles_to_lancedb(
+                self.ARTICLES,
+                "vn_news_chunks",
+                local_path=tmp,
+                embedder=embedder,
+                embed_batch_size=2,
+                upsert_batch_size=2,
+            )
+            self.assertGreaterEqual(n1, 2)
+            self.assertEqual(n1, n2)
+            self.assertTrue(all(len(call) > 0 for call in embedder.calls))
+            self.assertTrue(
+                any("passage: [Giáo dục] Thầy cô bối rối" in text for call in embedder.calls for text in call)
+            )
+
+            stats = lancedb_sync.lancedb_stats(
+                table_name="vn_news_chunks", local_path=tmp
+            )
+            self.assertTrue(stats["exists"])
+            self.assertEqual(stats["total_chunks"], n1)
+            self.assertEqual(stats["unique_articles"], 2)
+            self.assertFalse(stats["fts_index"])
+            self.assertFalse(stats["vector_index"])
+            self.assertEqual(
+                stats["schema_columns"], list(lancedb_sync.CHUNK_COLUMNS)
+            )
+
+            db = lancedb_sync.connect_lancedb(local_path=tmp)
+            table = db.open_table("vn_news_chunks")
+            columns = list(table.schema.names)
+            self.assertEqual(columns, list(lancedb_sync.CHUNK_COLUMNS))
+            arrow = table.to_arrow()
+            row = arrow.slice(0, 1).to_pylist()[0]
+            self.assertEqual(len(row["vector"]), 384)
+            self.assertEqual(row["chunk_id"], f"{row['global_article_id']}_c000")
+
+            index_result = lancedb_sync.ensure_lancedb_indexes(table)
+            self.assertTrue(index_result["fts_index"])
+            self.assertFalse(index_result["vector_index"])
+            stats_after = lancedb_sync.lancedb_stats(
+                table_name="vn_news_chunks", local_path=tmp
+            )
+            self.assertTrue(stats_after["fts_index"])
+            self.assertFalse(stats_after["vector_index"])
+
+    def test_vector_index_threshold_calls_create_index_only_when_large(self) -> None:
+        small_table = mock.MagicMock()
+        small_table.count_rows.return_value = 97
+        res_small = lancedb_sync.ensure_lancedb_indexes(small_table)
+        self.assertTrue(res_small["fts_index"])
+        self.assertFalse(res_small["vector_index"])
+        small_table.create_index.assert_not_called()
+
+        large_table = mock.MagicMock()
+        large_table.count_rows.return_value = 20_000
+        res_large = lancedb_sync.ensure_lancedb_indexes(large_table)
+        self.assertTrue(res_large["fts_index"])
+        self.assertTrue(res_large["vector_index"])
+        large_table.create_index.assert_called_once()
+        kwargs = large_table.create_index.call_args.kwargs
+        self.assertEqual(kwargs["metric"], "cosine")
+        self.assertEqual(kwargs["index_type"], "IVF_PQ")
+        self.assertEqual(kwargs["vector_column_name"], "vector")
+        self.assertEqual(kwargs["num_sub_vectors"], 48)
+
+    def test_connect_lancedb_azure_storage_options_without_secret_hardcode(self) -> None:
+        fake_lancedb = mock.MagicMock()
+        with mock.patch.dict(
+            os.environ,
+            {
+                "AZURE_STORAGE_ACCOUNT": "ntquang0410",
+                "AZURE_STORAGE_CONTAINER": "lakehouse",
+                "AZURE_STORAGE_KEY": "dummy-key-for-test",
+                "LANCEDB_URI": "",
+            },
+            clear=False,
+        ), mock.patch.dict(sys.modules, {"lancedb": fake_lancedb}):
+            lancedb_sync.connect_lancedb()
+        fake_lancedb.connect.assert_called_once_with(
+            "az://lakehouse/lancedb",
+            storage_options={
+                "account_name": "ntquang0410",
+                "account_key": "dummy-key-for-test",
+            },
+        )
+        cfg = lancedb_sync.get_lancedb_config()
+        self.assertEqual(cfg["uri"], "az://lakehouse/lancedb")
+        self.assertEqual(cfg["table"], "vn_news_chunks")
+
+    def test_cli_parser_flags(self) -> None:
+        parser = lancedb_sync.build_parser()
+        args = parser.parse_args(["--stats", "--build-indexes", "--vector-index-min-rows", "5"])
+        self.assertTrue(args.stats)
+        self.assertTrue(args.build_indexes)
+        self.assertEqual(args.vector_index_min_rows, 5)
 
 
 @unittest.skipUnless(HAS_UNDERTHSEA, "underthesea chưa cài trên host")

@@ -3,3 +3,6 @@ qdrant-client==1.20.1
 sentence-transformers>=3.0.0
 openai>=1.60.0
 python-dotenv>=1.0.0
+lancedb==0.41.0
+pyarrow>=16.0.0
+tantivy==0.26.2

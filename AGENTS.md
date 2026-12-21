@@ -7,11 +7,11 @@
 ## 1. Tổng quan Dự án (Project Overview)
 
 * **Tên hệ thống:** Vietnam News AI-Ready Data Lakehouse (Đồ án cuối kỳ môn Xử lý Dữ liệu Lớn — nhóm 3 sinh viên).
-* **Mô hình kiến trúc:** **Hybrid ELT Data Lakehouse (05 Lớp chuẩn)** kết hợp **Local Docker (siêu nhẹ)** + **Azure for Students (100 USD)** + **Qdrant Cloud Free (0 USD)**.
+* **Mô hình kiến trúc:** **Hybrid ELT Data Lakehouse (05 Lớp chuẩn)** kết hợp **Local Docker (siêu nhẹ)** + **Azure for Students (100 USD)** + **LanceDB trên Azure ADLS Gen2** (Qdrant Cloud Free chỉ còn là backend legacy tùy chọn).
 * **Mục tiêu cốt lõi:**
   1. Thu thập tin tức báo chí Việt Nam (VnExpress, Tuổi Trẻ, Dân Trí) gồm cả dữ liệu lịch sử (Backfill từ kho USB/Drive) và luồng trực tiếp (RSS / cào nóng 1 link bất kỳ / Replay demo nghẽn).
   2. Lưu trữ và xử lý theo kiến trúc Medallion (**Bronze $\rightarrow$ Silver $\rightarrow$ Gold**) chuẩn **Delta Lake** trên **Azure ADLS Gen2**.
-  3. Phục vụ đồng thời 3 nhu cầu ở tầng tiêu thụ: **BI Dashboard (Apache Superset)**, **Ad-hoc SQL (Synapse Studio)** và **AI Semantic Search / RAG Chatbot (Qdrant Cloud + Streamlit)**.
+  3. Phục vụ đồng thời 3 nhu cầu ở tầng tiêu thụ: **BI Dashboard (Apache Superset)**, **Ad-hoc SQL (Synapse Studio)** và **AI Hybrid Search / RAG Chatbot (LanceDB Full-Text Chunking + Streamlit)**.
 
 ---
 
@@ -39,12 +39,12 @@
                      │                                                                            │
 [LỚP 4: API & SERVING - 100% Cloud]                                                               │
     ├── Azure Synapse Serverless SQL Pool (:1433, Zero-Copy T-SQL API)                            │
-    └── Qdrant Cloud Free (1GB RAM, Vector 384-dim API) ◄──(Live Embed / Colab GPU Backfill)──────┘
+    └── LanceDB trên ADLS Gen2 (az://lakehouse/lancedb, table vn_news_chunks) ◄──(Chunk E5 + Hybrid Vector/BM25)──┘
                      │
 [LỚP 5: CONSUMPTION - BI, SQL & AI RAG]
     ├── Apache Superset (:8088, SQLAlchemy pymssql -> BI Dashboards, Top Comments & Image URL)
     ├── Azure Synapse Studio (Web T-SQL Editor -> Kiểm chứng & JOIN bảng Silver/Gold)
-    └── Streamlit App (Qdrant Cloud + LLM API -> Semantic Search & News RAG Chatbot)
+    └── Streamlit App (LanceDB Hybrid Search + AMD Token Lab LLM -> News RAG Chatbot)
 ```
 
 ---
@@ -60,10 +60,10 @@
 | **Lớp 1** | *(Tùy chọn)* Kafka UI | `provectuslabs/kafka-ui:v0.7.2` (Docker `profiles: ["ui"]`, port `8080`) | Local Docker |
 | **Lớp 2** | Object Storage | **Azure ADLS Gen2** (`ntquang0410`, container `lakehouse`, Hierarchical Namespace ON, LRS, Hot Tier, Region `Japan East`) | Azure Cloud |
 | **Lớp 2** | ELT & Streaming Engine | `apache/spark:4.2.1-python3` + `org.apache.spark:spark-sql-kafka-0-10_2.13:4.2.1` + `org.apache.hadoop:hadoop-azure:3.4.1` | Local Docker |
-| **Lớp 2** | NLP & Embedding | `underthesea` + Spark MLlib (`CountVectorizer` + `IDF`) + `intfloat/multilingual-e5-small` (384 chiều) | Spark / Colab GPU |
+| **Lớp 2** | NLP & Embedding | `underthesea` + Spark MLlib (`CountVectorizer` + `IDF`) + `intfloat/multilingual-e5-small` (384 chiều) + `lancedb`/`pyarrow`/`tantivy` (Full-Text Chunking) | Spark / Colab GPU |
 | **Lớp 3** | Table Format & Metadata | `io.delta:delta-spark_4.2_2.13:4.4.1` (`_delta_log/`) + **Azure Synapse Serverless SQL Catalog** (`Japan East`) | Azure Cloud |
-| **Lớp 4** | SQL & Vector API | **Azure Synapse Serverless SQL Pool** (`:1433`) + **Qdrant Cloud Free** (AWS `Seoul`, `v1.20.4`, 1GB RAM / 4GB Disk) | Cloud PaaS |
-| **Lớp 5** | Consumption | **Apache Superset** (`apache/superset:4.1.1` + `pymssql`, `profiles: ["bi"]`, port `8088`) + **Synapse Studio (Web)** + **Streamlit** (`streamlit`, `qdrant-client`, `google-genai`) | Local Docker / Web |
+| **Lớp 4** | SQL & Vector API | **Azure Synapse Serverless SQL Pool** (`:1433`) + **LanceDB trên Azure ADLS Gen2** (`az://lakehouse/lancedb`, table `vn_news_chunks`, Hybrid Vector + BM25) + Qdrant Cloud Free (legacy tùy chọn khi `VECTOR_BACKEND=qdrant`) | Cloud PaaS / ADLS |
+| **Lớp 5** | Consumption | **Apache Superset** (`apache/superset:4.1.1` + `pymssql`, `profiles: ["bi"]`, port `8088`) + **Synapse Studio (Web)** + **Streamlit** (`streamlit`, `lancedb`, `pyarrow`, `tantivy`, `sentence-transformers`, `openai`) | Local Docker / Web |
 
 ### Các công nghệ ĐÃ LOẠI BỎ (DO NOT INTRODUCE)
 AI Agent **TUYỆT ĐỐI KHÔNG** tự ý thêm lại các thành phần sau vào kiến trúc hoặc `docker-compose.yml`:
@@ -100,10 +100,11 @@ vn-news-ai-lakehouse/
 ├── 02_spark_lakehouse/              # [TV2 - Lớp 2 & 3 Storage, ELT Split, Metadata, Embedding]
 │   ├── requirements.txt
 │   ├── transforms.py                # Logic dùng chung: chuẩn hóa NFC, UTC+7, tách 4 Silver, tính 3 Gold
-│   ├── qdrant_sync.py               # Nhúng title+sapo (e5-small) & upsert Qdrant Cloud
-│   ├── backfill_bronze_to_silver.py # Chạy 1 lần xử lý tập Parquet Backfill lên Silver/Gold
-│   ├── pipeline_streaming_etl.py    # 1 Job foreachBatch: Kafka -> Bronze -> 4 Silver -> 3 Gold + Qdrant Live
-│   └── colab_backfill_embed.ipynb   # Notebook Colab GPU T4 nhúng 50k bài lên Qdrant Cloud
+│   ├── lancedb_sync.py              # Chunk full-text tiếng Việt + E5 embedding + merge_insert LanceDB az://
+│   ├── qdrant_sync.py               # (Legacy tùy chọn) nhúng title+sapo & upsert Qdrant Cloud
+│   ├── backfill_bronze_to_silver.py # Chạy 1 lần Parquet Backfill -> Silver/Gold + sync LanceDB/Qdrant
+│   ├── pipeline_streaming_etl.py    # 1 Job foreachBatch: Kafka -> Bronze -> 4 Silver -> LanceDB -> 3 Gold
+│   └── colab_backfill_embed.ipynb   # Colab GPU T4 chunk 150k bài + E5 batch 256 -> LanceDB az://
 │
 ├── 03_synapse_sql/                  # [TV2 & TV3 - Lớp 3 & 4 Metadata Catalog & SQL Views]
 │   ├── create_delta_views.sql       # Tạo DB vn_news_lakehouse, schemas & Views FORMAT='DELTA'
@@ -185,23 +186,16 @@ Khi chạy `--mode rss`, `--mode single --url <URL>` hoặc `--mode replay`, Cra
    * `gold/top_engagement/`: Xếp hạng bài viết có mức độ tương tác bình luận & phản hồi cao nhất theo chuyên mục/ngày (kèm `thumbnail_url` để hiển thị trên Apache Superset).
    * `gold/tfidf_keywords/`: Top từ khóa tiếng Việt nổi bật trích xuất bằng **`underthesea` + `CountVectorizer` + `IDF`** (tra ngược đúng từ gốc từ `vocabulary`).
 
-### 5.5. Schema trên Qdrant Cloud (`QDRANT_COLLECTION`, mặc định `vn-news-lakehouse`)
-* **Vector:** $384$ chiều (`Distance.COSINE`), nhúng từ chuỗi `f"passage: {title}. {sapo}"` bằng `intfloat/multilingual-e5-small`. (Khi truy vấn dùng tiền tố `f"query: {user_query}"`).
-* **Payload gọn nhẹ (bắt buộc để nằm gọn trong gói Free 1GB RAM):**
-  ```json
-  {
-    "global_article_id": "vnexpress_5147912",
-    "title": "...",
-    "sapo": "...",
-    "source": "vnexpress",
-    "category_name": "Thời sự",
-    "published_date": "2026-12-19",
-    "canonical_url": "https://...",
-    "thumbnail_url": "https://...",
-    "comment_total": 10
-  }
-  ```
-* **CẤM** lưu `raw_html`, `blocks` hay full `text` dài vào payload của Qdrant Cloud.
+### 5.5. Schema LanceDB trên Azure ADLS Gen2 (`az://lakehouse/lancedb`, bảng `vn_news_chunks`)
+* **Mục tiêu:** Full-Text Chunking + Hybrid Search (Vector + BM25/RRF) cho 150.000+ bài, không bị giới hạn RAM 1 GiB của Qdrant Free.
+* **Chunking tiếng Việt:** NFC, ưu tiên đoạn văn (`\n`), không cắt giữa từ, `chunk_size=900`, `chunk_overlap=150`; fallback `sapo` → `title` để mọi bài có ít nhất 1 chunk.
+  * `chunk_id = f"{global_article_id}_c{idx:03d}"`
+  * chuỗi nhúng: `f"passage: [{category_name}] {title}. {chunk_text}"` bằng `intfloat/multilingual-e5-small` (384 chiều, cosine, `normalize_embeddings=True`).
+* **Cột bảng `vn_news_chunks`:** `chunk_id`, `global_article_id`, `chunk_index`, `chunk_text`, `title`, `sapo`, `source`, `category_name`, `published_date`, `canonical_url`, `thumbnail_url`, `comment_total`, `vector`.
+* **Ghi idempotent:** `table.merge_insert("chunk_id").when_matched_update_all().when_not_matched_insert_all().execute(...)`.
+* **Index:** FTS BM25 trên `chunk_text` (`create_fts_index("chunk_text", replace=True)`); IVF-PQ vector index (`metric="cosine"`) chỉ tạo khi `>= 10_000` chunks.
+* **Truy vấn:** mặc định Hybrid (Vector + BM25 qua RRF); hỗ trợ Vector và Full-Text BM25; lọc metadata bằng SQL expression an toàn cho `source`, `category_name`, `published_date`.
+* *(Legacy tùy chọn)* Khi `VECTOR_BACKEND=qdrant`: vẫn hỗ trợ collection `vn-news-lakehouse` 384 chiều, payload 9 trường gọn (`global_article_id`, `title`, `sapo`, `source`, `category_name`, `published_date`, `canonical_url`, `thumbnail_url`, `comment_total`), **cấm** lưu `raw_html`/`blocks`/full `text`.
 
 ### 5.6. Kết nối Apache Superset tới Azure Synapse Serverless SQL
 * **Driver bắt buộc:** Cài thêm `pymssql` trong image `apache/superset:4.1.1`.
@@ -245,17 +239,26 @@ AZURE_STORAGE_ACCOUNT=ntquang0410
 AZURE_STORAGE_CONTAINER=lakehouse
 AZURE_STORAGE_KEY=your_azure_storage_key_here
 
-# --- Lớp 4: Azure Synapse Serverless SQL & Qdrant Cloud Free (AWS Seoul) ---
+# --- Lớp 4: Azure Synapse Serverless SQL & LanceDB trên Azure ADLS Gen2 ---
 SYNAPSE_SQL_ENDPOINT=your-workspace-ondemand.sql.azuresynapse.net
 SYNAPSE_SQL_DATABASE=vn_news_lakehouse
 SYNAPSE_SQL_USER=your_synapse_sql_admin_user
 SYNAPSE_SQL_PASSWORD=your_synapse_sql_password_here
+# Vector Serving mặc định: LanceDB trên ADLS Gen2 (dùng chung AZURE_STORAGE_ACCOUNT/KEY)
+VECTOR_BACKEND=lancedb
+LANCEDB_URI=az://lakehouse/lancedb
+LANCEDB_TABLE=vn_news_chunks
+
+# Qdrant Cloud (legacy/tùy chọn khi VECTOR_BACKEND=qdrant)
 QDRANT_URL=https://your-cluster-id.cloud.qdrant.io
 QDRANT_API_KEY=your_qdrant_api_key_here
 QDRANT_COLLECTION=vn-news-lakehouse
 
 # --- Lớp 5: Apache Superset & Streamlit RAG ---
 SUPERSET_SECRET_KEY=change_me_to_random_secret_key
+AMD_BASE_URL=https://api.tokenlab.amd.com/v1
+AMD_API_KEY=your_amd_token_lab_api_key_here
+AMD_DEFAULT_MODEL=Qwen4-35B-A3B
 GEMINI_API_KEY=your_gemini_api_key_here
 ```
 
@@ -293,11 +296,17 @@ docker exec -it lakehouse_spark spark-submit \
   --conf spark.sql.catalog.spark_catalog=org.apache.spark.sql.delta.catalog.DeltaCatalog \
   /opt/spark/work-dir/pipeline_streaming_etl.py
 
-# TV3 - Chạy ứng dụng Streamlit News RAG
+# TV2 - Chunk + embed backfill lên LanceDB az://lakehouse/lancedb
+# (trong spark-submit backfill_bronze_to_silver.py, thêm --sync-vector hoặc --sync-lancedb)
+
+# TV2 - Kiểm tra / dựng FTS + IVF-PQ index cho LanceDB
+docker exec -it lakehouse_spark python3 /opt/spark/work-dir/lancedb_sync.py --build-indexes
+
+# TV3 - Chạy ứng dụng Streamlit News RAG (mặc định LanceDB Hybrid Search)
 streamlit run 04_consumption/streamlit_rag/app_rag.py
 ```
 
 ### Luồng Demo Chuẩn (Bảo vệ đồ án)
 1. **TV1 (Lớp 1):** Nhờ giảng viên chọn ngẫu nhiên 1 link bài báo mới nhất $\rightarrow$ chạy `--mode single --url "<link>"` bắn gói JSON gọn lên Kafka (không phụ thuộc USB) + chạy `--mode replay` trình diễn Consumer Lag.
-2. **TV2 (Lớp 2 & 3):** Mở Spark UI (`:4040`) cho thấy job `foreachBatch` tự động phân tách 1 gói Bronze thành **4 bảng Silver** (`articles`, `article_images`, `article_tags`, `article_comments`), mở Azure Storage Browser chỉ rõ `_delta_log/` và điểm vector mới trên Qdrant Cloud Dashboard.
+2. **TV2 (Lớp 2 & 3):** Mở Spark UI (`:4040`) cho thấy job `foreachBatch` tự động phân tách 1 gói Bronze thành **4 bảng Silver** (`articles`, `article_images`, `article_tags`, `article_comments`), mở Azure Storage Browser chỉ rõ `_delta_log/` và dữ liệu `az://lakehouse/lancedb/vn_news_chunks` (chunk mới + FTS index).
 3. **TV3 (Lớp 4 & 5):** Mở **Synapse Studio** chạy `JOIN` kiểm chứng đúng bài báo + ảnh giảng viên vừa chọn, bấm **Refresh** trên **Apache Superset (`:8088`)** (hiển thị xu hướng, Top bình luận & ảnh qua `Image URL`), và hỏi **Streamlit News RAG Chatbot** về nội dung bài báo vừa cào.

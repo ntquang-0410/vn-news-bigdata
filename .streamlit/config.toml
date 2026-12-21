@@ -1,0 +1,44 @@
+# Streamlit 1.65+ — Bảng màu Vietnam News AI Lakehouse
+# Tự động thích ứng Light/Dark; primary thay màu đỏ mặc định cho slider/tab/button.
+# Semantic colors: Emerald (GREEN/AMD), Amber (category), Sky (Cosine similarity).
+
+[theme]
+base = "light"
+primaryColor = "#6366F1"
+font = "sans serif"
+
+[theme.light]
+primaryColor = "#4F46E5"
+backgroundColor = "#F8FAFC"
+secondaryBackgroundColor = "#EEF2FF"
+textColor = "#0F172A"
+borderColor = "#CBD5E1"
+linkColor = "#4F46E5"
+greenColor = "#10B981"
+yellowColor = "#F59E0B"
+blueColor = "#0EA5E9"
+violetColor = "#6366F1"
+
+[theme.light.sidebar]
+backgroundColor = "#F1F5F9"
+secondaryBackgroundColor = "#E2E8F0"
+borderColor = "#CBD5E1"
+textColor = "#0F172A"
+
+[theme.dark]
+primaryColor = "#6366F1"
+backgroundColor = "#0B1020"
+secondaryBackgroundColor = "#131A2B"
+textColor = "#F1F5F9"
+borderColor = "#334155"
+linkColor = "#818CF8"
+greenColor = "#10B981"
+yellowColor = "#F59E0B"
+blueColor = "#0EA5E9"
+violetColor = "#818CF8"
+
+[theme.dark.sidebar]
+backgroundColor = "#0E1525"
+secondaryBackgroundColor = "#1A2337"
+borderColor = "#2B3952"
+textColor = "#F1F5F9"

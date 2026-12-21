@@ -220,6 +220,7 @@ class ColabNotebookTest(unittest.TestCase):
             "global_article_id",
             "title",
             "sapo",
+            "text",
             "source",
             "category_name",
             "published_date",
@@ -228,32 +229,31 @@ class ColabNotebookTest(unittest.TestCase):
             "comment_total",
         ):
             self.assertIn(f'"{col}"', self.code)
-        self.assertNotIn('"text"', self.code)
         self.assertNotIn("raw_html", self.code.lower())
 
-    def test_notebook_embedding_qdrant_resume_and_payload(self) -> None:
+    def test_notebook_lancedb_chunk_embed_resume_and_indexes(self) -> None:
         self.assertIn("intfloat/multilingual-e5-small", self.code)
+        self.assertIn("import lancedb", self.code)
+        self.assertIn("LANCEDB_URI", self.code)
+        self.assertIn("LANCEDB_TABLE", self.code)
+        self.assertIn('"vn_news_chunks"', self.code)
+        self.assertIn("az://{AZURE_STORAGE_CONTAINER}/lancedb", self.code)
         self.assertIn("EMBED_BATCH_SIZE = 256", self.code)
         self.assertIn("UPSERT_BATCH_SIZE = 500", self.code)
         self.assertIn("upsert_batch_size = 500", self.code)
-        self.assertIn("passage: {title or ''}. {sapo or ''}", self.code)
-        self.assertIn("PointStruct", self.code)
-        self.assertIn("Distance.COSINE", self.code)
-        self.assertIn("size=VECTOR_SIZE", self.code)
-        self.assertIn("uuid.uuid5", self.code)
-        self.assertIn("https://github.com/ntquang-0410/vn-news-bigdata/qdrant/articles", self.code)
-        self.assertIn("fetch_existing_point_ids", self.code)
+        self.assertIn("chunk_article_text", self.code)
+        self.assertIn("merge_insert(\"chunk_id\")", self.code)
+        self.assertIn("when_matched_update_all", self.code)
+        self.assertIn("when_not_matched_insert_all", self.code)
+        self.assertIn("passage: [", self.code)
+        self.assertIn("existing_article_ids", self.code)
         self.assertIn("tqdm", self.code)
-        self.assertIn("ensure_collection_optimized", self.code)
-        self.assertIn("ScalarType.INT8", self.code)
-        self.assertIn("always_ram=True", self.code)
-        self.assertIn("on_disk=True", self.code)
-        self.assertIn("PayloadSchemaType.KEYWORD", self.code)
-        self.assertIn("wait=False", self.code)
-        self.assertIn("time.sleep(0.05)", self.code)
-        self.assertIn("upsert_with_retry", self.code)
-        self.assertIn("client.get_collection(QDRANT_COLLECTION)", self.code)
-        self.assertIn("green", self.code)
+        self.assertIn("ensure_lancedb_indexes", self.code)
+        self.assertIn("create_fts_index", self.code)
+        self.assertIn("create_index", self.code)
+        self.assertIn("IVF_PQ", self.code)
+        self.assertNotIn("PointStruct", self.code)
+        self.assertNotIn("QDRANT_API_KEY", self.code)
         for field in (
             "global_article_id",
             "title",

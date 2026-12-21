@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
-"""Unified Spark Structured Streaming job: Kafka -> Bronze -> Silver -> Qdrant -> Gold.
+"""Unified Spark Structured Streaming job: Kafka -> Bronze -> Silver -> Vector (LanceDB) -> Gold.
 
 Mỗi micro-batch (``foreachBatch``) thực hiện:
 1. Ghi nguyên gói JSON vào ``bronze/live_raw`` (Delta).
 2. Tách & upsert 4 bảng Silver Delta (articles, article_images, article_tags, article_comments).
-3. Nhúng ``passage: title. sapo`` & upsert bài mới trong batch lên Qdrant Cloud.
+3. Chunk + embed (E5) & upsert bài mới trong batch lên LanceDB trên Azure
+   (``az://<container>/lancedb``, mặc định) hoặc Qdrant Cloud (``VECTOR_BACKEND=qdrant``).
 4. Cập nhật 3 bảng Gold Delta định kỳ (mỗi 5 batch hoặc ``GOLD_EVERY_BATCH=true``).
 
 Biến môi trường:
+- ``VECTOR_BACKEND``: ``lancedb`` (mặc định) hoặc ``qdrant``.
 - ``KAFKA_STARTING_OFFSETS``: ``latest`` (mặc định) hoặc ``earliest`` khi test.
 - ``GOLD_EVERY_BATCH``: ``true`` để cập nhật Gold mọi batch.
 - ``GOLD_REFRESH_EVERY_BATCHES``: chu kỳ batch cập nhật Gold (mặc định 5).
@@ -26,8 +28,9 @@ import time
 from pathlib import Path
 
 try:
-    from . import qdrant_sync, spark_session, transforms
+    from . import lancedb_sync, qdrant_sync, spark_session, transforms
 except ImportError:  # pragma: no cover - spark-submit chạy script trực tiếp
+    import lancedb_sync  # type: ignore[no-redef]
     import qdrant_sync  # type: ignore[no-redef]
     import spark_session  # type: ignore[no-redef]
     import transforms  # type: ignore[no-redef]
@@ -55,7 +58,7 @@ def _env_bool(name: str, default: bool = False) -> bool:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Kafka -> Bronze/Silver/Gold Delta + Qdrant Cloud"
+        description="Kafka -> Bronze/Silver/Gold Delta + LanceDB (hoặc Qdrant) Vector Serving"
     )
     parser.add_argument(
         "--local-path",
@@ -73,9 +76,34 @@ def build_parser() -> argparse.ArgumentParser:
         help="Thư mục checkpoint streaming (mặc định <base>/checkpoints/vn_news_stream_etl)",
     )
     parser.add_argument(
+        "--sync-vector",
+        action="store_true",
+        help="Bật sync vector theo VECTOR_BACKEND (mặc định lancedb)",
+    )
+    parser.add_argument(
+        "--sync-lancedb",
+        action="store_true",
+        help="Sync chunk + embedding lên LanceDB az://<container>/lancedb",
+    )
+    parser.add_argument(
+        "--sync-qdrant",
+        action="store_true",
+        help="Tương thích ngược: sync lên Qdrant Cloud",
+    )
+    parser.add_argument(
+        "--no-vector",
+        action="store_true",
+        help="Tắt toàn bộ bước sync vector",
+    )
+    parser.add_argument(
+        "--no-lancedb",
+        action="store_true",
+        help="Tắt sync LanceDB",
+    )
+    parser.add_argument(
         "--no-qdrant",
         action="store_true",
-        help="Tắt bước nhúng/upsert Qdrant (dùng khi test offline)",
+        help="Tương thích ngược: tắt sync Qdrant",
     )
     parser.add_argument(
         "--gold-every-batch",
@@ -97,15 +125,48 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def resolve_stream_backends(args) -> list[str]:
+    """Xác định backend vector cần sync cho streaming job."""
+    if args.no_vector:
+        return []
+    env_backend = (
+        os.getenv("VECTOR_BACKEND", "lancedb").strip().lower() or "lancedb"
+    )
+    if env_backend not in {"lancedb", "qdrant"}:
+        env_backend = "lancedb"
+    backends: list[str] = []
+    if args.sync_lancedb:
+        backends.append("lancedb")
+    if args.sync_qdrant:
+        backends.append("qdrant")
+    if args.sync_vector and not backends:
+        backends.append(env_backend)
+    if not backends:
+        backends.append(env_backend)
+    if args.no_qdrant:
+        backends = [b for b in backends if b != "qdrant"]
+    if args.no_lancedb:
+        backends = [b for b in backends if b != "lancedb"]
+    return list(dict.fromkeys(backends))
+
+
 def make_batch_processor(
     spark,
     base_path: str,
     *,
-    use_qdrant: bool,
+    vector_backends: list[str] | None = None,
+    use_qdrant: bool | None = None,
     gold_every_batch: bool,
     gold_refresh_every: int,
 ):
+    """Tạo hàm ``foreachBatch`` cho streaming ETL.
+
+    ``vector_backends`` mới (lancedb/qdrant); ``use_qdrant`` giữ tương thích nếu
+    caller cũ chỉ truyền cờ boolean.
+    """
     bronze_live_raw_path = f"{base_path.rstrip('/')}/bronze/live_raw"
+    if vector_backends is None:
+        vector_backends = ["qdrant"] if use_qdrant else []
 
     def process_batch(batch_df, batch_id: int) -> None:
         started = time.time()
@@ -128,22 +189,70 @@ def make_batch_processor(
             )
             transforms.upsert_silver_tables(spark, tables, base_path)
 
-            # 3) Qdrant Cloud: nhúng & upsert các bài mới trong batch
-            if use_qdrant and qdrant_sync.qdrant_configured():
-                try:
-                    synced = qdrant_sync.sync_articles_df(tables["articles"])
-                    logger.info("Batch %d: đã upsert %d bài lên Qdrant", batch_id, synced)
-                except Exception as exc:  # noqa: BLE001 - không làm chết ELT nếu Qdrant lỗi
-                    logger.exception("Batch %d: lỗi Qdrant (bỏ qua): %s", batch_id, exc)
-            elif use_qdrant:
-                logger.warning(
-                    "Batch %d: bỏ qua Qdrant vì thiếu QDRANT_URL/QDRANT_API_KEY", batch_id
-                )
+            # 3) Vector Serving: LanceDB (chunk full-text) hoặc Qdrant Cloud
+            for backend in vector_backends:
+                if backend == "qdrant":
+                    if qdrant_sync.qdrant_configured():
+                        try:
+                            synced = qdrant_sync.sync_articles_df(tables["articles"])
+                            logger.info(
+                                "Batch %d: đã upsert %d bài lên Qdrant",
+                                batch_id,
+                                synced,
+                            )
+                        except Exception as exc:  # noqa: BLE001
+                            logger.exception(
+                                "Batch %d: lỗi Qdrant (bỏ qua): %s", batch_id, exc
+                            )
+                        finally:
+                            qdrant_sync.release_embedding_model()
+                    else:
+                        logger.warning(
+                            "Batch %d: bỏ qua Qdrant vì thiếu QDRANT_URL/QDRANT_API_KEY",
+                            batch_id,
+                        )
+                elif backend == "lancedb":
+                    try:
+                        columns = [
+                            "global_article_id",
+                            "title",
+                            "sapo",
+                            "text",
+                            "source",
+                            "category_name",
+                            "published_date",
+                            "canonical_url",
+                            "thumbnail_url",
+                            "comment_total",
+                        ]
+                        article_rows = (
+                            row.asDict(recursive=False)
+                            for row in tables["articles"]
+                            .select(*columns)
+                            .toLocalIterator()
+                        )
+                        synced = lancedb_sync.upsert_articles_to_lancedb(
+                            article_rows,
+                            table_name=os.getenv("LANCEDB_TABLE")
+                            or lancedb_sync.DEFAULT_TABLE_NAME,
+                        )
+                        logger.info(
+                            "Batch %d: đã chunk + upsert %d chunk lên LanceDB",
+                            batch_id,
+                            synced,
+                        )
+                    except Exception as exc:  # noqa: BLE001
+                        logger.exception(
+                            "Batch %d: lỗi LanceDB (bỏ qua ELT): %s", batch_id, exc
+                        )
+                    finally:
+                        lancedb_sync.release_embedding_model()
 
             # 4) Gold Delta định kỳ
             if gold_every_batch or (batch_id % max(1, int(gold_refresh_every)) == 0):
                 # Giải phóng model embedding (nếu vừa dùng) để tránh OOM khi MLlib TF-IDF chạy
                 qdrant_sync.release_embedding_model()
+                lancedb_sync.release_embedding_model()
                 gold_counts = transforms.rebuild_gold_tables(spark, base_path)
                 logger.info(
                     "Batch %d: rebuild Gold xong %s",
@@ -231,10 +340,12 @@ def main(argv: list[str] | None = None) -> int:
             )
         )
 
+        vector_backends = resolve_stream_backends(args)
+        logger.info("Streaming vector backends: %s", vector_backends)
         process_batch = make_batch_processor(
             spark,
             base_path,
-            use_qdrant=not args.no_qdrant,
+            vector_backends=vector_backends,
             gold_every_batch=bool(args.gold_every_batch),
             gold_refresh_every=args.gold_refresh_every,
         )

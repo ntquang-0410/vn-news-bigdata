@@ -1,6 +1,8 @@
 # Spark 4.2.1 (Scala 2.13, Java 21) + Python 3.10 cho Lớp 2/3
 # Delta Lake 4.4.1, Kafka connector và Azure ADLS connector được nạp qua
 # spark-submit --packages theo AGENTS.md (không bake cứng trong image).
+# LanceDB + pyarrow + tantivy (Full-Text Chunking/Hybrid Search trên az://) được
+# cài từ requirements.txt cùng underthesea/qdrant-client/sentence-transformers.
 FROM apache/spark:4.2.1-python3
 
 USER root

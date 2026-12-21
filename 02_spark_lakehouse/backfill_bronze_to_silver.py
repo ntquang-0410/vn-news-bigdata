@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Job backfill: Bronze Parquet (ADLS Gen2 hoặc local) -> 4 bảng Silver + 3 bảng Gold Delta.
+"""Job backfill: Bronze Parquet (ADLS Gen2 hoặc local) -> 4 bảng Silver + 3 bảng Gold Delta
++ đồng bộ Vector Serving (LanceDB mặc định trên az://<container>/lancedb, hoặc Qdrant).
 
 Ví dụ trong container Spark:
     docker exec -it lakehouse_spark spark-submit \\
@@ -18,12 +19,14 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import os
 import sys
 from pathlib import Path
 
 try:
-    from . import qdrant_sync, spark_session, transforms
+    from . import lancedb_sync, qdrant_sync, spark_session, transforms
 except ImportError:  # pragma: no cover - spark-submit chạy script trực tiếp
+    import lancedb_sync  # type: ignore[no-redef]
     import qdrant_sync  # type: ignore[no-redef]
     import spark_session  # type: ignore[no-redef]
     import transforms  # type: ignore[no-redef]
@@ -78,9 +81,19 @@ def build_parser() -> argparse.ArgumentParser:
         help="Không tính lại 3 bảng Gold sau khi ghi Silver",
     )
     parser.add_argument(
+        "--sync-vector",
+        action="store_true",
+        help="Sync vector theo VECTOR_BACKEND (mặc định lancedb, hoặc qdrant)",
+    )
+    parser.add_argument(
+        "--sync-lancedb",
+        action="store_true",
+        help="Full-text chunk + embed & upsert lên LanceDB az://<container>/lancedb",
+    )
+    parser.add_argument(
         "--sync-qdrant",
         action="store_true",
-        help="Nhúng & upsert Silver vừa xử lý lên Qdrant Cloud (mặc định tắt cho backfill)",
+        help="Tương thích ngược: nhúng & upsert lên Qdrant Cloud",
     )
     parser.add_argument(
         "--qdrant-limit",
@@ -88,7 +101,56 @@ def build_parser() -> argparse.ArgumentParser:
         default=0,
         help="Giới hạn số bài upsert Qdrant (0 = tất cả)",
     )
+    parser.add_argument(
+        "--vector-limit",
+        type=int,
+        default=0,
+        help="Giới hạn số bài upsert vector backend (0 = tất cả)",
+    )
     return parser
+
+
+def resolve_vector_backends(args) -> list[str]:
+    env_backend = (os.getenv("VECTOR_BACKEND", "lancedb").strip().lower() or "lancedb")
+    if env_backend not in {"lancedb", "qdrant"}:
+        env_backend = "lancedb"
+    backends: list[str] = []
+    if args.sync_lancedb:
+        backends.append("lancedb")
+    if args.sync_qdrant:
+        backends.append("qdrant")
+    if args.sync_vector and not backends:
+        backends.append(env_backend)
+    return list(dict.fromkeys(backends))
+
+
+def sync_lancedb_from_silver(spark, base_path: str, *, limit: int = 0) -> int:
+    """Đọc Silver Delta (gồm cột text) -> chunk + embed + merge_insert LanceDB."""
+    silver_path = f"{base_path.rstrip('/')}/silver/articles"
+    silver_articles = spark.read.format("delta").load(silver_path)
+    columns = [
+        "global_article_id",
+        "title",
+        "sapo",
+        "text",
+        "source",
+        "category_name",
+        "published_date",
+        "canonical_url",
+        "thumbnail_url",
+        "comment_total",
+    ]
+    selected = silver_articles.select(*columns)
+    if limit and int(limit) > 0:
+        selected = selected.limit(int(limit))
+    rows = (row.asDict(recursive=False) for row in selected.toLocalIterator())
+    try:
+        return lancedb_sync.upsert_articles_to_lancedb(
+            rows,
+            table_name=os.getenv("LANCEDB_TABLE") or lancedb_sync.DEFAULT_TABLE_NAME,
+        )
+    finally:
+        lancedb_sync.release_embedding_model()
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -159,22 +221,46 @@ def main(argv: list[str] | None = None) -> int:
             gold_counts = transforms.rebuild_gold_tables(spark, base_path)
             logger.info("Đã rebuild Gold: %s", json.dumps(gold_counts, ensure_ascii=False))
 
-        # Chạy Qdrant sau Gold để model embedding không chiếm RAM của driver khi MLlib chạy
-        if args.sync_qdrant:
-            if qdrant_sync.qdrant_configured():
+        vector_backends = resolve_vector_backends(args)
+        vector_limit = args.vector_limit or args.qdrant_limit
+        logger.info(
+            "Vector backend cần sync=%s (VECTOR_BACKEND=%s)",
+            vector_backends,
+            os.getenv("VECTOR_BACKEND", "lancedb"),
+        )
+
+        # Sync vector sau Gold để model embedding không chiếm RAM của driver khi MLlib chạy
+        for backend in vector_backends:
+            if backend == "qdrant":
+                if qdrant_sync.qdrant_configured():
+                    try:
+                        silver_articles = spark.read.format("delta").load(
+                            f"{base_path.rstrip('/')}/silver/articles"
+                        )
+                        synced = qdrant_sync.sync_articles_df(
+                            silver_articles, limit=vector_limit
+                        )
+                        logger.info("Đã upsert %d bài lên Qdrant Cloud", synced)
+                    finally:
+                        qdrant_sync.release_embedding_model()
+                else:
+                    logger.warning(
+                        "Bỏ qua --sync-qdrant: thiếu QDRANT_URL/QDRANT_API_KEY"
+                    )
+            elif backend == "lancedb":
                 try:
-                    # Đọc lại từ Silver đã ghi để tránh giữ DataFrame parse JSON
-                    silver_articles = spark.read.format("delta").load(
-                        f"{base_path.rstrip('/')}/silver/articles"
+                    synced = sync_lancedb_from_silver(
+                        spark, base_path, limit=vector_limit
                     )
-                    synced = qdrant_sync.sync_articles_df(
-                        silver_articles, limit=args.qdrant_limit
+                    logger.info(
+                        "Đã chunk + upsert %d chunk bài báo lên LanceDB (%s)",
+                        synced,
+                        os.getenv("LANCEDB_URI")
+                        or lancedb_sync.get_lancedb_config()["uri"],
                     )
-                    logger.info("Đã upsert %d bài lên Qdrant Cloud", synced)
-                finally:
-                    qdrant_sync.release_embedding_model()
-            else:
-                logger.warning("Bỏ qua --sync-qdrant: thiếu QDRANT_URL/QDRANT_API_KEY")
+                except Exception as exc:  # noqa: BLE001
+                    logger.exception("Lỗi sync LanceDB: %s", exc)
+                    return 1
 
         logger.info("BACKFILL hoàn tất: base=%s", base_path)
         return 0
