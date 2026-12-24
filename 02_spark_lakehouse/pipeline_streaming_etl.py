@@ -118,6 +118,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Chu kỳ batch cập nhật Gold (mặc định 5)",
     )
     parser.add_argument(
+        "--skip-gold",
+        action="store_true",
+        help="Không tính Gold trong job streaming (chạy bước Gold riêng để đỡ tốn RAM)",
+    )
+    parser.add_argument(
         "--available-now",
         action="store_true",
         help="Chạy tới khi xử lý hết dữ liệu hiện có rồi dừng (test)",
@@ -158,12 +163,15 @@ def make_batch_processor(
     use_qdrant: bool | None = None,
     gold_every_batch: bool,
     gold_refresh_every: int,
+    skip_gold: bool = False,
 ):
     """Tạo hàm ``foreachBatch`` cho streaming ETL.
 
     ``vector_backends`` mới (lancedb/qdrant); ``use_qdrant`` giữ tương thích nếu
     caller cũ chỉ truyền cờ boolean.
     """
+    from pyspark.sql import functions as F
+
     bronze_live_raw_path = f"{base_path.rstrip('/')}/bronze/live_raw"
     if vector_backends is None:
         vector_backends = ["qdrant"] if use_qdrant else []
@@ -181,6 +189,18 @@ def make_batch_processor(
             bronze_rows = batch_df.select(
                 "global_article_id", "raw_payload", "ingest_mode", "crawled_at"
             )
+            # Chạy lại một đợt không được ghi trùng tin đã có trong Bronze
+            if transforms._delta_exists(spark, bronze_live_raw_path):
+                keys = ["global_article_id", "crawled_at"]
+                existing = (
+                    spark.read.format("delta")
+                    .load(bronze_live_raw_path)
+                    .select(*keys)
+                    .distinct()
+                )
+                bronze_rows = bronze_rows.join(existing, on=keys, how="left_anti").select(
+                    "global_article_id", "raw_payload", "ingest_mode", "crawled_at"
+                )
             bronze_rows.write.format("delta").mode("append").save(bronze_live_raw_path)
 
             # 2) Silver Delta (4 bảng, upsert idempotent)
@@ -225,9 +245,30 @@ def make_batch_processor(
                             "thumbnail_url",
                             "comment_total",
                         ]
+                        # comment_total lấy từ Silver: tin RSS không kèm bình luận nên
+                        # số trong batch bằng 0, còn Silver đã giữ số đúng.
+                        silver_totals = (
+                            spark.read.format("delta")
+                            .load(f"{base_path.rstrip('/')}/silver/articles")
+                            .select("global_article_id", "comment_total")
+                        )
+                        batch_ids = [
+                            row[0]
+                            for row in tables["articles"]
+                            .select("global_article_id")
+                            .distinct()
+                            .collect()
+                        ]
+                        if len(batch_ids) <= transforms.MAX_IDS_FOR_FILE_SKIPPING:
+                            # Để Delta bỏ qua tệp không chứa bài trong batch
+                            silver_totals = silver_totals.filter(
+                                F.col("global_article_id").isin(batch_ids)
+                            )
                         article_rows = (
                             row.asDict(recursive=False)
                             for row in tables["articles"]
+                            .drop("comment_total")
+                            .join(silver_totals, on="global_article_id", how="left")
                             .select(*columns)
                             .toLocalIterator()
                         )
@@ -249,7 +290,9 @@ def make_batch_processor(
                         lancedb_sync.release_embedding_model()
 
             # 4) Gold Delta định kỳ
-            if gold_every_batch or (batch_id % max(1, int(gold_refresh_every)) == 0):
+            if not skip_gold and (
+                gold_every_batch or batch_id % max(1, int(gold_refresh_every)) == 0
+            ):
                 # Giải phóng model embedding (nếu vừa dùng) để tránh OOM khi MLlib TF-IDF chạy
                 qdrant_sync.release_embedding_model()
                 lancedb_sync.release_embedding_model()
@@ -348,6 +391,7 @@ def main(argv: list[str] | None = None) -> int:
             vector_backends=vector_backends,
             gold_every_batch=bool(args.gold_every_batch),
             gold_refresh_every=args.gold_refresh_every,
+            skip_gold=bool(args.skip_gold),
         )
 
         writer = (
