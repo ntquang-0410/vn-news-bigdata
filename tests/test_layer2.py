@@ -667,6 +667,12 @@ class TokenizerTest(unittest.TestCase):
         self.assertTrue(any("_" in t for t in tokens))
         self.assertNotIn("và", tokens)
 
+    def test_tokenize_drops_number_phrases_and_units_but_keeps_names(self) -> None:
+        raw = ["1.700 điểm", "2-0 Fulham", "| A00", "tỷ", "USD", "c", "U23", "Covid-19", "giá xăng"]
+        with mock.patch("underthesea.word_tokenize", return_value=raw):
+            tokens = transforms.tokenize_vietnamese("nội dung bất kỳ")
+        self.assertEqual(tokens, ["a00", "u23", "covid-19", "giá_xăng"])
+
     def test_tfidf_source_uses_count_vectorizer_and_idf(self) -> None:
         source = (SPARK_DIR / "transforms.py").read_text(encoding="utf-8")
         self.assertIn("from pyspark.ml.feature import CountVectorizer, IDF", source)
