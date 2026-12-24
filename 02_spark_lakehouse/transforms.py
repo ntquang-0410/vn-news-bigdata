@@ -17,6 +17,7 @@ import re
 import unicodedata
 import uuid
 from datetime import datetime
+from email.utils import parsedate_to_datetime
 from typing import Any, Mapping
 from zoneinfo import ZoneInfo
 
@@ -120,8 +121,18 @@ def _as_list(value: Any) -> list[Any]:
     return value if isinstance(value, list) else []
 
 
+# Kiểu ngày trong RSS (RFC 822), ví dụ "Tue, 22 Dec 2026 09:41:09 +0700"
+_RFC822_DATE = re.compile(r"^(?:[A-Za-z]{3},\s*)?\d{1,2}\s+[A-Za-z]{3}\s+\d{4}\s+\d")
+# Khoảng trắng quanh dấu múi giờ, ví dụ "2026-12-22 06:05 + 07:00"
+_SPACED_OFFSET = re.compile(r"(\d{2}:\d{2}(?:\.\d+)?)\s*([+-])\s*(\d{2}:?\d{2})$")
+
+
 def parse_timestamp_vn(value: Any) -> datetime | None:
-    """Parse timestamp về datetime có timezone ``Asia/Ho_Chi_Minh``."""
+    """Parse timestamp về datetime có timezone ``Asia/Ho_Chi_Minh``.
+
+    Nhận ISO 8601, ISO có khoảng trắng quanh múi giờ (VnExpress) và RFC 822 của
+    RSS (Dân Trí, VnExpress).
+    """
     if value is None:
         return None
     if isinstance(value, (int, float)):
@@ -132,7 +143,16 @@ def parse_timestamp_vn(value: Any) -> datetime | None:
     text = str(value).strip()
     if not text:
         return None
+    if _RFC822_DATE.match(text):
+        try:
+            dt = parsedate_to_datetime(text)
+        except (TypeError, ValueError, IndexError):
+            return None
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=TZ_VN)
+        return dt.astimezone(TZ_VN)
     iso = text.replace("Z", "+00:00") if text.endswith("Z") else text
+    iso = _SPACED_OFFSET.sub(r"\1\2\3", iso)
     try:
         dt = datetime.fromisoformat(iso)
     except ValueError:
@@ -816,14 +836,38 @@ def _delta_exists(spark, path: str) -> bool:
         return False
 
 
-def _merge_articles(spark, df, path: str) -> None:
-    """MERGE INTO Delta bằng DeltaTable API trực tiếp (an toàn với foreachBatch)."""
+# Trên ngưỡng này danh sách mã bài quá dài, lọc theo mã không còn lợi
+MAX_IDS_FOR_FILE_SKIPPING = 2000
+
+
+def _merge_articles(spark, df, path: str, ids: list[str] | None = None) -> None:
+    """MERGE INTO Delta bằng DeltaTable API trực tiếp (an toàn với foreachBatch).
+
+    Tin RSS không kèm bình luận nên ``comment_total``/``reply_total`` của nó bằng 0;
+    khi đó giữ số đang có trong Silver thay vì ghi đè về 0.
+
+    ``ids`` là mọi mã bài có trong ``df``. Đưa danh sách này vào điều kiện MERGE để
+    Delta bỏ qua các tệp chắc chắn không chứa bài cần tìm (dựa vào min/max của tệp),
+    thay vì mở toàn bộ bảng. Kết quả ghi không đổi.
+    """
     from delta.tables import DeltaTable
+    from pyspark.sql import functions as F
+
+    updates = {name: F.col(f"s.`{name}`") for name in df.columns}
+    for name in ("comment_total", "reply_total"):
+        if name in updates:
+            updates[name] = F.when(
+                F.coalesce(F.col(f"s.`{name}`"), F.lit(0)) > 0, F.col(f"s.`{name}`")
+            ).otherwise(F.col(f"t.`{name}`"))
+
+    condition = F.col("t.`global_article_id`") == F.col("s.`global_article_id`")
+    if ids and len(ids) <= MAX_IDS_FOR_FILE_SKIPPING:
+        condition = condition & F.col("t.`global_article_id`").isin(ids)
 
     target = DeltaTable.forPath(df.sparkSession, path).alias("t")
     (
-        target.merge(df.alias("s"), "t.`global_article_id` = s.`global_article_id`")
-        .whenMatchedUpdateAll()
+        target.merge(df.alias("s"), condition)
+        .whenMatchedUpdate(set=updates)
         .whenNotMatchedInsertAll()
         .execute()
     )
@@ -863,6 +907,7 @@ def upsert_silver_tables(spark, tables: Mapping[str, Any], base_path: str) -> di
     - ``articles``: Delta MERGE theo PK ``global_article_id`` (partition theo ``published_date``).
     - 3 bảng con: xóa các dòng thuộc các ``global_article_id`` trong batch hiện tại
       (DeltaTable.delete với Column API, không nối chuỗi SQL) rồi append batch mới.
+      Riêng ``article_comments`` chỉ xóa của bài có bình luận trong batch.
     """
     root = str(base_path).rstrip("/")
     articles_path = f"{root}/silver/articles"
@@ -871,6 +916,11 @@ def upsert_silver_tables(spark, tables: Mapping[str, Any], base_path: str) -> di
     comments_path = f"{root}/silver/article_comments"
 
     articles = tables["articles"].select(*ARTICLES_COLUMNS)
+    ids = [
+        str(row[0])
+        for row in articles.select("global_article_id").distinct().collect()
+        if row[0]
+    ]
     if not _delta_exists(spark, articles_path):
         (
             articles.write.format("delta")
@@ -880,13 +930,7 @@ def upsert_silver_tables(spark, tables: Mapping[str, Any], base_path: str) -> di
             .save(articles_path)
         )
     else:
-        _merge_articles(spark, articles, articles_path)
-
-    ids = [
-        str(row[0])
-        for row in articles.select("global_article_id").distinct().collect()
-        if row[0]
-    ]
+        _merge_articles(spark, articles, articles_path, ids)
 
     child_specs = (
         ("article_images", images_path, ARTICLE_IMAGES_COLUMNS),
@@ -897,7 +941,16 @@ def upsert_silver_tables(spark, tables: Mapping[str, Any], base_path: str) -> di
         df = tables[key].select(*columns)
         exists = _delta_exists(spark, path)
         if exists:
-            _delete_ids_for_children(spark, path, ids)
+            stale_ids = ids
+            if key == "article_comments":
+                # Chỉ thay bình luận của bài có bình luận trong batch. Tin RSS không
+                # kèm bình luận, nếu xóa theo mọi id sẽ mất bình luận đã có.
+                stale_ids = [
+                    str(row[0])
+                    for row in df.select("global_article_id").distinct().collect()
+                    if row[0]
+                ]
+            _delete_ids_for_children(spark, path, stale_ids)
             # Chỉ append khi có dữ liệu để tránh commit rỗng
             if not df.isEmpty():
                 df.write.format("delta").mode("append").save(path)
@@ -1114,15 +1167,16 @@ def rebuild_gold_tables(
             .select(*TOP_ENGAGEMENT_COLUMNS)
         )
 
-        tfidf_keywords = build_tfidf_keywords_df(
-            spark, articles, top_n=int(top_keywords_per_article)
-        ).select(*TFIDF_KEYWORDS_COLUMNS)
-
         daily_path = f"{root}/gold/daily_metrics"
         top_path = f"{root}/gold/top_engagement"
         tfidf_path = f"{root}/gold/tfidf_keywords"
+        # Hai bảng này tính nhanh nên ghi trước, không phải chờ TF-IDF
         _write_delta_overwrite(daily, daily_path)
         _write_delta_overwrite(top_engagement, top_path)
+
+        tfidf_keywords = build_tfidf_keywords_df(
+            spark, articles, top_n=int(top_keywords_per_article)
+        ).select(*TFIDF_KEYWORDS_COLUMNS)
         _write_delta_overwrite(tfidf_keywords, tfidf_path)
         tfidf_keywords.unpersist()
 

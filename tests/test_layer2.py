@@ -59,6 +59,20 @@ class NormalizationTest(unittest.TestCase):
             "2026-12-14",
         )
         self.assertEqual(transforms.extract_published_date(""), "undated")
+        # Ba kiểu ngày thực tế gặp ở các báo
+        for raw, expected in (
+            ("2026-12-22T06:05:00+07:00", "2026-12-22T06:05:00+07:00"),
+            ("Tue, 22 Dec 2026 09:41:09 +0700", "2026-12-22T09:41:09+07:00"),
+            ("2026-12-22 06:05 + 07:00", "2026-12-22T06:05:00+07:00"),
+            # Đổi múi giờ làm sang ngày hôm sau ở Việt Nam
+            ("Mon, 21 Dec 2026 20:16:21 +0000", "2026-12-22T03:16:21+07:00"),
+        ):
+            with self.subTest(raw=raw):
+                self.assertEqual(transforms.normalize_timestamp_vn(raw), expected)
+                self.assertEqual(transforms.extract_published_date(raw), expected[:10])
+        for raw in ("không rõ", "Tue, 99 Dec 2026 09:41:09 +0700", "2026-12-22 - 5"):
+            with self.subTest(raw=raw):
+                self.assertEqual(transforms.extract_published_date(raw), "undated")
         self.assertEqual(
             transforms.normalize_timestamp_vn("2026-12-14T07:00:00+07:00"),
             "2026-12-14T07:00:00+07:00",
@@ -681,6 +695,67 @@ class SparkLayer2Test(unittest.TestCase):
     def tearDownClass(cls) -> None:
         cls.spark.stop()
         cls._tmp.cleanup()
+
+    def test_rss_message_without_comments_keeps_existing_comments(self) -> None:
+        """Tin RSS (không kèm bình luận) không được xóa bình luận đã có trong Silver."""
+        base = f"{self.base_path}_rss"
+        full = load_fixture()
+
+        def upsert(payload) -> None:
+            df = self.spark.createDataFrame(
+                [(json.dumps(payload, ensure_ascii=False),)], ["payload_json"]
+            )
+            transforms.upsert_silver_tables(
+                self.spark,
+                transforms.extract_silver_tables(self.spark, df, payload_col="payload_json"),
+                base,
+            )
+
+        def article():
+            rows = self.spark.read.format("delta").load(f"{base}/silver/articles").collect()
+            self.assertEqual(len(rows), 1)
+            return rows[0]
+
+        def comment_count() -> int:
+            return self.spark.read.format("delta").load(f"{base}/silver/article_comments").count()
+
+        upsert(full)
+        before = article()
+        self.assertGreater(before["comment_total"], 0)
+        self.assertEqual(comment_count(), 56)
+
+        rss = json.loads(json.dumps(full))
+        rss["article"]["title"] = "Tiêu đề đã sửa"
+        rss["comments_normalized"] = []
+        rss["comments_summary"] = {
+            **rss["comments_summary"], "total": None, "reply_total": None, "fetched": 0,
+        }
+        upsert(rss)
+        after = article()
+        self.assertEqual(after["title"], "Tiêu đề đã sửa")
+        self.assertEqual(after["comment_total"], before["comment_total"])
+        self.assertEqual(after["reply_total"], before["reply_total"])
+        self.assertEqual(comment_count(), 56)
+
+        # Tin có bình luận vẫn thay bộ bình luận cũ của bài như trước
+        newer = json.loads(json.dumps(full))
+        newer["comments_normalized"] = newer["comments_normalized"][:3]
+        newer["comments_summary"] = {**newer["comments_summary"], "total": 3}
+        upsert(newer)
+        self.assertEqual(comment_count(), 3)
+        self.assertEqual(article()["comment_total"], 3)
+
+        # Bài chưa có trong Silver được chèn thêm, bài cũ giữ nguyên
+        other = json.loads(json.dumps(full))
+        other["global_article_id"] = "vnexpress_9999009"
+        other["source_article_id"] = "9999009"
+        upsert(other)
+        rows = self.spark.read.format("delta").load(f"{base}/silver/articles").collect()
+        self.assertEqual(
+            {row["global_article_id"]: row["comment_total"] for row in rows},
+            {full["global_article_id"]: 3, "vnexpress_9999009": before["comment_total"]},
+        )
+        self.assertEqual(comment_count(), 3 + 56)
 
     def test_spark_extract_upsert_and_gold_pipeline(self) -> None:
         from pyspark.sql import functions as F
