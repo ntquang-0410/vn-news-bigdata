@@ -939,7 +939,7 @@ selected_model = st.sidebar.selectbox(
     options=list(AMD_MODELS),
     index=list(AMD_MODELS).index(default_model),
     label_visibility="collapsed",
-    help="Mặc định Qwen4-35B-A3B; fallback DeepSeek-V4-Flash-0731, Qwen3.8-27B.",
+    help="Mặc định Qwen4-35B-A3B; fallback DeepSeek-V4-Flash, Qwen3.8-27B.",
 )
 
 try:

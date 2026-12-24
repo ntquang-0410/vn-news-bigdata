@@ -137,7 +137,7 @@ class RagCoreTest(unittest.TestCase):
     def test_supported_amd_models_list(self) -> None:
         self.assertEqual(
             list(rag_core.AMD_MODELS),
-            ["Qwen4-35B-A3B", "DeepSeek-V4-Flash-0731", "Qwen3.8-27B"],
+            ["Qwen4-35B-A3B", "DeepSeek-V4-Flash", "Qwen3.8-27B"],
         )
         self.assertEqual(rag_core.DEFAULT_LLM_MODEL, "Qwen4-35B-A3B")
         self.assertEqual(list(rag_core.SUPPORTED_MODELS), list(rag_core.AMD_MODELS))
@@ -248,11 +248,66 @@ class RagCoreTest(unittest.TestCase):
         self.assertEqual(captured["model"], "Qwen4-35B-A3B")
         self.assertEqual(captured["messages"], rag_core.build_rag_messages("Giáo viên gặp khó gì?", articles))
         self.assertLessEqual(captured["temperature"], 0.3)
+        self.assertEqual(
+            captured["extra_body"], {"chat_template_kwargs": {"enable_thinking": False}}
+        )
 
         no_context = rag_core.generate_rag_answer(
             "Câu hỏi ngoài ngữ cảnh", [], client=fake_client
         )
         self.assertEqual(no_context, rag_core.NO_CONTEXT_ANSWER)
+
+    def _ask_with_replies(self, replies, chunk_text="Giáo viên lo lắng vì KPI."):
+        calls = []
+        pending = list(replies)
+
+        def create(**kwargs):
+            calls.append(kwargs)
+            reply = pending.pop(0)
+            if isinstance(reply, Exception):
+                raise reply
+            message = SimpleNamespace(content=reply)
+            return SimpleNamespace(choices=[SimpleNamespace(message=message)])
+
+        answer = rag_core.generate_rag_answer(
+            "Giáo viên gặp khó gì?",
+            [{"title": "KPI", "chunk_text": chunk_text}],
+            client=SimpleNamespace(
+                chat=SimpleNamespace(completions=SimpleNamespace(create=create))
+            ),
+            settings={"model": "m"},
+        )
+        return answer, calls
+
+    def test_answer_with_chinese_characters_is_asked_again(self) -> None:
+        answer, calls = self._ask_with_replies(
+            ["Các vấn đề 其他 gồm KPI [1].", "Các vấn đề khác gồm KPI [1]."]
+        )
+        self.assertEqual(answer, "Các vấn đề khác gồm KPI [1].")
+        self.assertEqual(len(calls), 2)
+        self.assertIn("其他", calls[1]["messages"][-1]["content"])
+
+        # Lần hai vẫn lẫn, hoặc lỗi mạng: bỏ chữ Hán, không hỏi thêm lần nữa
+        for second in ("Vấn đề cụ thể (具体) là KPI [1].", RuntimeError("timeout")):
+            answer, calls = self._ask_with_replies(
+                ["Vấn đề cụ thể (具体) là KPI [1].", second]
+            )
+            self.assertEqual(answer, "Vấn đề cụ thể là KPI [1].")
+            self.assertEqual(len(calls), 2)
+
+        # Mô hình trả về rỗng thì không được báo nhầm là "không tìm thấy thông tin"
+        answer, calls = self._ask_with_replies([""])
+        self.assertEqual(answer, rag_core.EMPTY_LLM_ANSWER)
+        self.assertNotIn("extra_body", calls[0])
+
+        # Câu trả lời sạch, hoặc chữ Hán có thật trong bài báo: giữ nguyên
+        for reply, text in (
+            ("KPI [1].", "KPI"),
+            ("Chữ 福 nghĩa là phúc [1].", "Bức thư pháp viết chữ 福."),
+        ):
+            answer, calls = self._ask_with_replies([reply], text)
+            self.assertEqual(answer, reply)
+            self.assertEqual(len(calls), 1)
 
     def test_semantic_search_with_mock_qdrant_client(self) -> None:
         client = mock.MagicMock()
@@ -466,6 +521,58 @@ class LanceDBRagTest(unittest.TestCase):
         self.assertEqual(hybrid_results[0]["search_mode"], "hybrid")
         self.assertEqual(hybrid_results[0]["score_type"], "relevance")
         self.assertEqual(hybrid_results[0]["global_article_id"], "vnexpress_5155533")
+
+    def test_search_does_not_download_vector_column(self) -> None:
+        from lancedb.query import LanceQueryBuilder
+
+        for mode in ("vector", "fts", "hybrid"):
+            seen = []
+            original = LanceQueryBuilder.select
+
+            def spy(builder, columns):
+                seen.append(list(columns))
+                return original(builder, columns)
+
+            with mock.patch.object(LanceQueryBuilder, "select", spy):
+                rows = rag_core.search_lancedb_chunks(
+                    "KPI giáo viên",
+                    table=self.table,
+                    config=self.config,
+                    search_mode=mode,
+                    embedder=self.embedder,
+                )
+            self.assertTrue(rows, mode)
+            self.assertGreater(rows[0]["score"], 0, mode)
+            self.assertTrue(seen, mode)
+            self.assertTrue(all("vector" not in columns for columns in seen), mode)
+
+    def test_optimize_adds_new_chunks_to_existing_index(self) -> None:
+        versions_before = {item["version"] for item in self.table.list_versions()}
+        article = dict(self.ARTICLES[0])
+        article.update(
+            global_article_id="vnexpress_999",
+            title="Bão số 15",
+            sapo="Bão vào biển Đông.",
+            text="Bão số 15 đổ bộ Quảng Ngãi.",
+        )
+        lancedb_sync.upsert_articles_to_lancedb(
+            [article], "vn_news_chunks", local_path=self.local_path, embedder=self.embedder
+        )
+        self.table.checkout_latest()
+        self.assertGreater(sum(lancedb_sync.lancedb_unindexed_rows(self.table).values()), 0)
+
+        result = lancedb_sync.optimize_lancedb_indexes(self.table)
+
+        self.assertGreater(sum(result["unindexed_before"].values()), 0)
+        self.assertEqual(sum(result["unindexed_after"].values()), 0)
+        self.assertEqual(result["rows"], self.table.count_rows())
+        self.assertLessEqual(
+            versions_before, {item["version"] for item in self.table.list_versions()}
+        )
+        rows = rag_core.search_lancedb_chunks(
+            "Quảng Ngãi", table=self.table, config=self.config, search_mode="fts"
+        )
+        self.assertEqual(rows[0]["global_article_id"], "vnexpress_999")
 
     def test_metadata_filters_source_category_date(self) -> None:
         filtered = rag_core.search_lancedb_chunks(
