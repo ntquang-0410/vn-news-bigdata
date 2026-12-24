@@ -152,6 +152,8 @@ Cấu hình chart:
 - **Metric:** `SUM(total_tfidf_score)`
 - **Row limit:** 20
 - **Sort:** descending theo `total_tfidf_score`.
+- Nếu dùng **Word Cloud** trên bảng `gold.tfidf_keywords`: phải bật **Sort by metric**. Không bật thì
+  Superset lấy các từ đầu bảng chữ cái (`0,05_điểm`, `0-1_arsenal`, ...) thay vì từ có điểm cao nhất.
 
 ## 5. Ghép Dashboard
 

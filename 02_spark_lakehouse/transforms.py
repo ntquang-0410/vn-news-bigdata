@@ -464,8 +464,32 @@ STOPWORDS_VI: frozenset[str] = frozenset(
         "liên_quan",
         "nhằm",
         "ngoài_ra",
+        # Đại từ, loại từ
+        "cô",
+        "cậu",
+        "bạn",
+        "ta",
+        "con",
+        "chiếc",
+        # Đơn vị đo, tiền tệ
+        "đồng",
+        "nghìn",
+        "triệu",
+        "tỉ",
+        "tỷ",
+        "usd",
+        "kg",
+        "km",
+        "m2",
+        "m²",
+        "km2",
+        "km²",
     }
 )
+
+# "1.700_điểm", "2-0_fulham", "10-15_phút": số dính với từ đứng sau, không phải từ khóa.
+# Tên riêng có số như "u23", "covid-19", "5g" vẫn được giữ.
+_NUMBER_PHRASE_RE = re.compile(r"\d[^_]*_")
 
 
 def tokenize_vietnamese(text: Any) -> list[str]:
@@ -484,12 +508,14 @@ def tokenize_vietnamese(text: Any) -> list[str]:
         if isinstance(raw_token, (tuple, list)):
             raw_token = " ".join(str(part) for part in raw_token)
         token = str(raw_token).strip().lower().replace(" ", "_")
-        token = token.strip("_.,;:!?()[]{}\"'“”‘’")
+        token = token.strip("_.,;:!?()[]{}|\"'“”‘’")
         if not token or "_" in token and not token.strip("_"):
             continue
         if not any(ch.isalpha() for ch in token):
             continue
-        if token in STOPWORDS_VI:
+        if token in STOPWORDS_VI or _NUMBER_PHRASE_RE.match(token):
+            continue
+        if len(token) == 1 and token.isascii():
             continue
         tokens.append(token)
     return tokens
