@@ -1,0 +1,134 @@
+services:
+  kafka:
+    image: apache/kafka:4.4.0
+    container_name: lakehouse_kafka
+    hostname: kafka
+    ports:
+      - "9092:29092"
+    environment:
+      KAFKA_HEAP_OPTS: "-Xmx512m -Xms256m"
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093,PLAINTEXT_HOST://:29092
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092,PLAINTEXT_HOST://localhost:9092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
+      KAFKA_NUM_PARTITIONS: 3
+      KAFKA_MESSAGE_MAX_BYTES: 5242880
+      KAFKA_REPLICA_FETCH_MAX_BYTES: 5242880
+      KAFKA_LOG_DIRS: /var/lib/kafka/data
+      CLUSTER_ID: VNNewsLakehouseKRaft01
+    volumes:
+      - kafka_data:/var/lib/kafka/data
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9092 >/dev/null 2>&1"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 20s
+
+  kafka-ui:
+    image: provectuslabs/kafka-ui:v0.7.2
+    container_name: lakehouse_kafka_ui
+    profiles: ["ui"]
+    depends_on:
+      kafka:
+        condition: service_healthy
+    ports:
+      - "8080:8080"
+    environment:
+      KAFKA_CLUSTERS_0_NAME: local
+      KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka:9092
+      KAFKA_CLUSTERS_0_READONLY: "false"
+      DYNAMIC_CONFIG_ENABLED: "true"
+
+  crawler:
+    build: ./01_crawler
+    container_name: lakehouse_crawler
+    depends_on:
+      kafka:
+        condition: service_healthy
+    environment:
+      KAFKA_BROKER: kafka:9092
+      KAFKA_TOPIC: vn_news_raw
+      STORAGE_BACKEND: ${STORAGE_BACKEND:-auto}
+      AZURE_STORAGE_ACCOUNT: ${AZURE_STORAGE_ACCOUNT:-}
+      AZURE_STORAGE_CONTAINER: ${AZURE_STORAGE_CONTAINER:-lakehouse}
+      AZURE_STORAGE_KEY: ${AZURE_STORAGE_KEY:-}
+      ADLS_CONNECTION_STRING: ${ADLS_CONNECTION_STRING:-}
+      ADLS_BACKFILL_PREFIX: bronze/backfill
+      ADLS_LIVE_RAW_PREFIX: bronze/live_raw
+      ADLS_LOCAL_ROOT: /workspace/lakehouse_local
+      BACKFILL_INPUT_DIR: /data/VN_News
+      STATE_DB_PATH: /workspace/state/seen_urls.db
+      BACKFILL_CACHE_DIR: /workspace/backfill_cache
+      PACKER_BATCH_SIZE: 1000
+    volumes:
+      - crawler_workspace:/workspace
+      - ${VN_NEWS_ARCHIVE_DIR:-./data/VN_News}:/data/VN_News:ro
+    command: ["python", "main.py", "--mode", "rss"]
+    restart: unless-stopped
+
+  superset:
+    build: ./04_consumption/superset
+    container_name: lakehouse_superset
+    profiles: ["bi"]
+    ports:
+      - "8088:8088"
+    environment:
+      SUPERSET_SECRET_KEY: ${SUPERSET_SECRET_KEY:-}
+      SUPERSET_ADMIN_USER: ${SUPERSET_ADMIN_USER:-admin}
+      SUPERSET_ADMIN_PASSWORD: ${SUPERSET_ADMIN_PASSWORD:-admin}
+      SUPERSET_ADMIN_EMAIL: ${SUPERSET_ADMIN_EMAIL:-admin@example.com}
+      SUPERSET_CONFIG_PATH: /app/superset_config.py
+      SUPERSET_DATA_DIR: /app/superset_home
+      TZ: Asia/Ho_Chi_Minh
+    volumes:
+      - superset_home:/app/superset_home
+    restart: unless-stopped
+
+  spark:
+    build: ./02_spark_lakehouse
+    container_name: lakehouse_spark
+    depends_on:
+      kafka:
+        condition: service_healthy
+    ports:
+      - "4040:4040"
+    environment:
+      KAFKA_BROKER: kafka:9092
+      KAFKA_TOPIC: vn_news_raw
+      SPARK_MASTER: ${SPARK_MASTER:-local[1]}
+      KAFKA_STARTING_OFFSETS: ${KAFKA_STARTING_OFFSETS:-latest}
+      KAFKA_MAX_OFFSETS_PER_TRIGGER: ${KAFKA_MAX_OFFSETS_PER_TRIGGER:-500}
+      STREAM_TRIGGER_INTERVAL: ${STREAM_TRIGGER_INTERVAL:-10 seconds}
+      GOLD_EVERY_BATCH: ${GOLD_EVERY_BATCH:-false}
+      GOLD_REFRESH_EVERY_BATCHES: ${GOLD_REFRESH_EVERY_BATCHES:-5}
+      AZURE_STORAGE_ACCOUNT: ${AZURE_STORAGE_ACCOUNT:-}
+      AZURE_STORAGE_CONTAINER: ${AZURE_STORAGE_CONTAINER:-lakehouse}
+      AZURE_STORAGE_KEY: ${AZURE_STORAGE_KEY:-}
+      QDRANT_URL: ${QDRANT_URL:-}
+      QDRANT_API_KEY: ${QDRANT_API_KEY:-}
+      QDRANT_COLLECTION: ${QDRANT_COLLECTION:-vn-news-lakehouse}
+      ADLS_LOCAL_ROOT: /workspace/lakehouse_local
+      SPARK_NO_DAEMONIZE: "1"
+    entrypoint: ["/bin/bash"]
+    command: ["-c", "sleep infinity"]
+    volumes:
+      - ./02_spark_lakehouse:/opt/spark/work-dir
+      - crawler_workspace:/workspace
+      - spark_ivy:/home/spark/.ivy2
+    restart: unless-stopped
+
+volumes:
+  kafka_data:
+  crawler_workspace:
+  spark_ivy:
+  superset_home:

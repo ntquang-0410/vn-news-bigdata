@@ -27,6 +27,7 @@ def clean_text(value: str | None, *, keep_newlines: bool = False) -> str:
     else:
         text = _WS_RE.sub(" ", text).strip()
         text = text.replace("\n", " ")
+    text = re.sub(r"\s+([,.;:!?])", r"\1", text)
     return _NEWLINE_RE.sub("\n\n", text).strip()
 
 
@@ -44,6 +45,21 @@ def slugify(value: str, max_length: int = 80) -> str:
     if not text:
         text = "untitled"
     return text[:max_length].rstrip("-")
+
+
+def category_slug_from_url(
+    category_url: str | None,
+    category_name: str | None = "",
+    max_length: int = 120,
+) -> str:
+    """Tạo slug category ổn định, ưu tiên path URL để tránh trùng tên con."""
+    path = (urlparse(category_url or "").path or "").strip("/")
+    path = re.sub(r"\.(?:html?|php|aspx)$", "", path, flags=re.IGNORECASE)
+    if path:
+        slug = slugify(path.replace("/", "-"), max_length=max_length)
+        if slug != "untitled":
+            return slug
+    return slugify(category_name or "unknown", max_length=min(max_length, 80))
 
 
 def sha256_text(value: str) -> str:

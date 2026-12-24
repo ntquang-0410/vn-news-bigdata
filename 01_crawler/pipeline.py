@@ -10,7 +10,7 @@ from . import __version__
 from .comments import fetch_comments
 from .extractor import extract_page
 from .fetcher import Fetcher, FetchError
-from .storage import download_images, write_json, write_text
+from .artifacts import download_images, write_json, write_text
 from .utils import slugify, utc_now_iso
 
 
@@ -29,6 +29,7 @@ def crawl(
     get_comments: bool = True,
     save_images: bool = False,
     max_comment_pages: int = 100,
+    category: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Cào một bài báo và trả về manifest của lần cào."""
     started = time.monotonic()
@@ -50,6 +51,19 @@ def crawl(
     else:
         data["source"]["fetched_at"] = utc_now_iso()
 
+    category_info: dict[str, Any] | None = None
+    if category:
+        category_info = {
+            "source": str(
+                category.get("source")
+                or data["source"].get("site_name")
+                or ""
+            ),
+            "name": str(category.get("name") or ""),
+            "slug": str(category.get("slug") or ""),
+            "url": str(category.get("url") or ""),
+        }
+
     article_id = data["source"].get("article_id")
     title = data["article"].get("title") or ""
     target = _output_dir(out_root, article_id, title, url)
@@ -58,7 +72,7 @@ def crawl(
     # HTML gốc nguyên bản
     write_text(target / "page.html", html)
 
-    # Bình luận
+    # Bình luận (API công khai hiện chỉ có ở VnExpress)
     comments: dict[str, Any] = {
         "available": False,
         "error": "disabled",
@@ -67,16 +81,24 @@ def crawl(
     }
     if get_comments:
         config = data.get("comments_config") or {}
-        site_id = config.get("site_id") or data["meta"]["lookup"].get("tt_site_id_new") or 1003497
+        site_name = data["source"].get("site_name")
         if article_id:
+            site_id = (
+                config.get("site_id")
+                or data["meta"]["lookup"].get("tt_site_id_new")
+                or 1003497
+            )
             comments = fetch_comments(
                 fetcher,
+                site_name=site_name,
                 article_id=article_id,
                 site_id=site_id,
                 object_type=int(config.get("article_type") or 1),
                 max_pages=max_comment_pages,
                 referer=url,
             )
+            if config.get("comment_count_hint") is not None:
+                comments["comment_count_hint"] = config["comment_count_hint"]
         else:
             comments = {
                 "available": False,
@@ -88,9 +110,14 @@ def crawl(
     # Ảnh (tuỳ chọn)
     image_report: list[dict[str, Any]] = []
     if save_images:
+        image_urls = (
+            data["article"].get("primary_image_urls")
+            or data["article"].get("image_urls")
+            or []
+        )
         image_report = download_images(
             fetcher,
-            data["article"].get("image_urls") or [],
+            image_urls,
             target / "images",
             referer=url,
         )
@@ -99,12 +126,15 @@ def crawl(
 
     article = data["article"]
     comments_summary = {
+        "site": comments.get("site"),
         "available": comments.get("available"),
         "error": comments.get("error"),
         "total": comments.get("total"),
         "totalitem": comments.get("totalitem"),
         "reply_total": comments.get("reply_total"),
+        "reply_fetched": comments.get("reply_fetched"),
         "fetched": comments.get("fetched"),
+        "comment_count_hint": comments.get("comment_count_hint"),
     }
 
     # JSON tổng hợp
@@ -124,6 +154,8 @@ def crawl(
         **data,
         "comments_summary": comments_summary,
     }
+    if category_info:
+        bundle["category"] = category_info
     write_json(target / "article.json", bundle)
 
     # Metadata thô tách riêng
@@ -185,6 +217,8 @@ def crawl(
             "comments": "comments.json",
         },
     }
+    if category_info:
+        manifest["category"] = category_info
     if save_images:
         manifest["downloaded_images"] = image_report
     write_json(target / "manifest.json", manifest)

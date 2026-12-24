@@ -9,6 +9,7 @@ from pathlib import Path
 
 from . import __version__
 from .fetcher import Fetcher, FetchError
+from .paths import DEFAULT_OUTPUT_DIR
 from .pipeline import crawl
 
 
@@ -33,13 +34,13 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "-o",
         "--out",
-        default="output",
-        help="Thư mục đầu ra (mặc định: output)",
+        default=DEFAULT_OUTPUT_DIR,
+        help=f"Thư mục đầu ra (mặc định: {DEFAULT_OUTPUT_DIR})",
     )
     parser.add_argument(
         "--no-comments",
         action="store_true",
-        help="Không gọi API bình luận",
+        help="Không gọi API bình luận (API hiện chỉ hỗ trợ VnExpress)",
     )
     parser.add_argument(
         "--download-images",
@@ -106,6 +107,15 @@ def _print_summary(manifest: dict) -> None:
         )
     )
     print(f"  Bình luận: {comments.get('fetched')}/{comments.get('total')} (gốc)")
+    if comments.get("reply_fetched") is not None:
+        print(
+            "             trả lời: "
+            f"{comments.get('reply_fetched')}/{comments.get('reply_total')}"
+        )
+    if not comments.get("available") and comments.get("error"):
+        hint = comments.get("comment_count_hint")
+        suffix = f", gợi ý từ trang: {hint}" if hint is not None else ""
+        print(f"             không lấy được ({comments['error']}{suffix})")
     print(f"  Thư mục  : {manifest.get('output_dir')}")
     print(f"  Thời gian: {manifest.get('elapsed_ms')} ms")
 

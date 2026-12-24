@@ -1,10 +1,12 @@
-"""Bộ cào dữ liệu bài báo VnExpress (raw extraction).
+"""Compatibility shim: implementation moved to 01_crawler/.
 
-Gói này tách riêng 4 việc:
-- fetcher: tải HTML/JSON với retry, lưu thông tin HTTP
-- extractor: bóc toàn bộ metadata + nội dung bài viết
-- comments: lấy bình luận qua API công khai của VnExpress
-- pipeline: ghép các bước và ghi artifact ra đĩa
+Legacy imports such as ``from crawler.paths import ...`` and tests keep
+working; new code should import from ``01_crawler`` sources through this
+package alias.
 """
 
-__version__ = "1.0.0"
+from pathlib import Path
+
+_IMPL = Path(__file__).resolve().parent.parent / "01_crawler"
+__path__ = [str(_IMPL)]
+__version__ = "2.0.0"
