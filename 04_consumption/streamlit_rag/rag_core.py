@@ -47,7 +47,7 @@ SEARCH_MODE_LABELS: dict[str, str] = {
 # Danh sách model AMD Token Lab hỗ trợ cho dropdown (mặc định Qwen4-35B-A3B)
 AMD_MODELS: tuple[str, ...] = (
     "Qwen4-35B-A3B",
-    "DeepSeek-V4-Flash-0731",
+    "DeepSeek-V4-Flash",
     "Qwen3.8-27B",
 )
 SUPPORTED_MODELS = AMD_MODELS
@@ -61,6 +61,10 @@ NO_CONTEXT_ANSWER = (
     "Tôi không tìm thấy thông tin phù hợp trong các bài báo hiện có."
 )
 
+EMPTY_LLM_ANSWER = (
+    "Mô hình không trả về nội dung. Bạn thử hỏi lại hoặc chọn mô hình khác."
+)
+
 SYSTEM_PROMPT = (
     "Bạn là trợ lý tin tức tiếng Việt của Vietnam News AI Lakehouse.\n"
     "QUY TẮC BẮT BUỘC (strictly grounded):\n"
@@ -70,7 +74,27 @@ SYSTEM_PROMPT = (
     "kèm tiêu đề và ngày đăng.\n"
     "4. Nếu ngữ cảnh không có thông tin phù hợp để trả lời, hãy nói rõ: "
     f'"{NO_CONTEXT_ANSWER}"\n'
-    "5. Trả lời ngắn gọn, rõ ràng bằng tiếng Việt."
+    "5. Trả lời ngắn gọn, tối đa khoảng 150 từ, đi thẳng vào câu hỏi; không lặp lại câu hỏi hay kể lại từng bài.\n"
+    "6. Chỉ viết bằng tiếng Việt. Tuyệt đối không dùng chữ Hán hay chèn từ tiếng Trung."
+)
+
+# Chữ Hán: các model Qwen đôi khi chèn vào câu trả lời tiếng Việt
+_HAN_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]+")
+
+# Chỉ kéo các cột giao diện cần; bỏ cột vector 384 chiều cho nhẹ đường truyền
+_LANCEDB_RESULT_COLUMNS: tuple[str, ...] = (
+    "chunk_id",
+    "global_article_id",
+    "chunk_index",
+    "chunk_text",
+    "title",
+    "sapo",
+    "source",
+    "category_name",
+    "published_date",
+    "canonical_url",
+    "thumbnail_url",
+    "comment_total",
 )
 
 _EMBEDDING_CACHE: dict[str, Any] = {}
@@ -743,6 +767,9 @@ def search_lancedb_chunks(
         )
     if where_expr:
         builder = builder.where(where_expr, prefilter=True)
+    # Cột điểm phải nêu đích danh khi dùng select(); hybrid tự thêm _relevance_score
+    score_columns = {"vector": ["_distance"], "fts": ["_score"]}.get(mode, [])
+    builder = builder.select([*_LANCEDB_RESULT_COLUMNS, *score_columns])
     builder = builder.limit(max(1, int(top_k)))
     rows = builder.to_list()
 
@@ -998,6 +1025,20 @@ def build_rag_messages(
     ]
 
 
+def find_foreign_han(answer: str, context: str = "") -> list[str]:
+    """Các cụm chữ Hán trong câu trả lời mà bài báo gốc không hề có."""
+    return [run for run in _HAN_RE.findall(answer or "") if run not in context]
+
+
+def _remove_foreign_han(answer: str, context: str = "") -> str:
+    cleaned = _HAN_RE.sub(
+        lambda match: match.group(0) if match.group(0) in context else "", answer
+    )
+    cleaned = re.sub(r"[(（]\s*[)）]", "", cleaned)
+    cleaned = re.sub(r"(?<=\S)[ \t]{2,}", " ", cleaned)
+    return re.sub(r"[ \t]+([,.;:!?])", r"\1", cleaned).strip()
+
+
 def generate_rag_answer(
     question: str,
     articles: Sequence[Mapping[str, Any]],
@@ -1008,24 +1049,61 @@ def generate_rag_answer(
     temperature: float = 0.2,
     max_tokens: int = 900,
 ) -> str:
-    """Gọi LLM sinh câu trả lời có căn cứ từ Top-K bài báo Qdrant."""
+    """Gọi LLM sinh câu trả lời có căn cứ từ Top-K bài báo.
+
+    Nếu câu trả lời lẫn chữ Hán không có trong bài gốc thì hỏi lại đúng một lần,
+    vẫn còn thì bỏ các chữ đó đi.
+    """
     if not articles:
         return NO_CONTEXT_ANSWER
     resolved = dict(settings) if settings is not None else resolve_llm_settings(model)
     target_client = client if client is not None else create_llm_client(resolved)
     messages = build_rag_messages(question, articles)
-    response = target_client.chat.completions.create(
-        model=resolved.get("model") or model or DEFAULT_LLM_MODEL,
-        messages=messages,
-        temperature=temperature,
-        max_tokens=max_tokens,
+    target_model = resolved.get("model") or model or DEFAULT_LLM_MODEL
+    # Qwen "suy nghĩ" trước khi trả lời, có lúc hết max_tokens mà chưa viết được chữ nào
+    extra: dict[str, Any] = (
+        {"extra_body": {"chat_template_kwargs": {"enable_thinking": False}}}
+        if target_model.startswith("Qwen")
+        else {}
     )
-    try:
-        content = response.choices[0].message.content or ""
-    except (AttributeError, IndexError, TypeError):
-        content = ""
-    content = content.strip()
-    return content or NO_CONTEXT_ANSWER
+
+    def _ask(request_messages: list[dict[str, str]]) -> str:
+        response = target_client.chat.completions.create(
+            model=target_model,
+            messages=request_messages,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            **extra,
+        )
+        try:
+            return (response.choices[0].message.content or "").strip()
+        except (AttributeError, IndexError, TypeError):
+            return ""
+
+    content = _ask(messages)
+    context = messages[-1]["content"]
+    foreign = find_foreign_han(content, context)
+    if foreign:
+        try:
+            retry = _ask(
+                [
+                    *messages,
+                    {"role": "assistant", "content": content},
+                    {
+                        "role": "user",
+                        "content": (
+                            "Câu trả lời trên lẫn chữ Hán: "
+                            f"{', '.join(dict.fromkeys(foreign))}. "
+                            "Hãy viết lại y nguyên nội dung và trích dẫn, "
+                            "thay các chữ đó bằng từ tiếng Việt tương ứng."
+                        ),
+                    },
+                ]
+            )
+        except Exception:  # noqa: BLE001 - lần gọi lại lỗi thì vẫn còn câu trả lời đầu
+            retry = ""
+        content = _remove_foreign_han(retry or content, context)
+    return content or EMPTY_LLM_ANSWER
 
 
 # ---------------------------------------------------------------------------

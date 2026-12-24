@@ -63,6 +63,8 @@ docker exec -it lakehouse_spark spark-submit \
 # 3) Kiểm tra stats / dựng FTS + IVF-PQ index cho LanceDB
 docker exec -it lakehouse_spark python3 /opt/spark/work-dir/lancedb_sync.py --stats
 docker exec -it lakehouse_spark python3 /opt/spark/work-dir/lancedb_sync.py --build-indexes
+# Sau mỗi đợt nạp lớn: đưa chunk mới vào index, nếu không tìm kiếm RAG sẽ chậm dần
+docker exec -it lakehouse_spark python3 /opt/spark/work-dir/lancedb_sync.py --optimize-indexes
 
 # Legacy Qdrant nếu cần so sánh: thêm --sync-qdrant (hoặc VECTOR_BACKEND=qdrant)
 ```

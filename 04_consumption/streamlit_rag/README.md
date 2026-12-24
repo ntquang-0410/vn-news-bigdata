@@ -42,7 +42,7 @@ GEMINI_API_KEY=...
 
 Model LLM hỗ trợ trong dropdown:
 - **`Qwen4-35B-A3B`** (mặc định)
-- **`DeepSeek-V4-Flash-0731`**
+- **`DeepSeek-V4-Flash`**
 - **`Qwen3.8-27B`**
 
 ## 2. Chạy ứng dụng
@@ -69,7 +69,7 @@ Mặc định mở tại `http://localhost:8501`.
 
 ## 4. Bộ lọc trên sidebar
 
-- Model LLM (`Qwen4-35B-A3B` / `DeepSeek-V4-Flash-0731` / `Qwen3.8-27B`)
+- Model LLM (`Qwen4-35B-A3B` / `DeepSeek-V4-Flash` / `Qwen3.8-27B`)
 - **Chế độ tìm kiếm:** `Hybrid (Vector + BM25)` / `Vector` / `Full-Text BM25`
 - Đầu báo (`source`) — facet từ LanceDB
 - Chuyên mục (`category_name`) — facet từ LanceDB
@@ -85,6 +85,8 @@ Mặc định mở tại `http://localhost:8501`.
   ```bash
   python 02_spark_lakehouse/lancedb_sync.py --stats
   python 02_spark_lakehouse/lancedb_sync.py --build-indexes
+  # Sau mỗi đợt nạp lớn: đưa chunk mới vào index, nếu không tìm kiếm sẽ chậm dần
+  python 02_spark_lakehouse/lancedb_sync.py --optimize-indexes
   ```
   hoặc chạy backfill/notebook với `VECTOR_BACKEND=lancedb`.
 - Model embedding và LanceDB table/client được cache bằng `@st.cache_resource`.

@@ -22,6 +22,7 @@ import re
 import sys
 import unicodedata
 import warnings
+from datetime import timedelta
 from pathlib import Path
 from typing import Any, Iterable, Mapping
 
@@ -35,6 +36,8 @@ EMBEDDING_MODEL = "intfloat/multilingual-e5-small"
 DEFAULT_TABLE_NAME = "vn_news_chunks"
 DEFAULT_LANCEDB_URI = "az://lakehouse/lancedb"
 VECTOR_INDEX_MIN_ROWS = 10_000
+# optimize() mặc định xóa các phiên bản cũ hơn 7 ngày; giữ lại để còn khôi phục
+INDEX_KEEP_VERSIONS = timedelta(days=3650)
 DEFAULT_CHUNK_SIZE = 900
 DEFAULT_CHUNK_OVERLAP = 150
 
@@ -577,6 +580,36 @@ def ensure_lancedb_indexes(
     return result
 
 
+def lancedb_unindexed_rows(table) -> dict[str, int]:
+    """Số chunk chưa nằm trong từng index. LanceDB phải quét thô các chunk này."""
+    unindexed: dict[str, int] = {}
+    for index in list(table.list_indices() or []):
+        stats = table.index_stats(index.name)
+        if stats is not None:
+            unindexed[str(index.name)] = int(stats.num_unindexed_rows or 0)
+    return unindexed
+
+
+def optimize_lancedb_indexes(table) -> dict[str, Any]:
+    """Nạp thêm các chunk mới vào index sẵn có, không dựng lại từ đầu.
+
+    merge_insert không tự cập nhật index, nên cần chạy hàm này sau mỗi đợt nạp lớn.
+    Các phiên bản cũ của bảng được giữ lại để còn khôi phục được.
+    """
+    version_before = int(table.version)
+    before = lancedb_unindexed_rows(table)
+    table.optimize(cleanup_older_than=INDEX_KEEP_VERSIONS)
+    result = {
+        "rows": int(table.count_rows()),
+        "version_before": version_before,
+        "version_after": int(table.version),
+        "unindexed_before": before,
+        "unindexed_after": lancedb_unindexed_rows(table),
+    }
+    logger.info("Đã cập nhật index LanceDB: %s", result)
+    return result
+
+
 def _index_kind(index_config) -> str:
     text = f"{getattr(index_config, 'index_type', '')} {getattr(index_config, 'type_url', '')}".upper()
     if "FTS" in text or "INVERTED" in text or "FULLTEXT" in text:
@@ -656,6 +689,11 @@ def lancedb_stats(
     except Exception as exc:  # noqa: BLE001
         logger.warning("Không đọc được list_indices: %s", exc)
         indexes = []
+    try:
+        unindexed_rows = lancedb_unindexed_rows(table)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Không đọc được index_stats: %s", exc)
+        unindexed_rows = {}
     kinds = [_index_kind(idx) for idx in indexes]
     index_names = sorted(
         {
@@ -678,6 +716,7 @@ def lancedb_stats(
         "vector_index": "vector" in kinds,
         "index_count": len(indexes),
         "indexes": index_names,
+        "unindexed_rows": unindexed_rows,
         "schema_columns": list(table.schema.names),
     }
 
@@ -712,6 +751,11 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Tạo/cập nhật FTS index và IVF-PQ vector index (nếu đủ ngưỡng)",
     )
+    parser.add_argument(
+        "--optimize-indexes",
+        action="store_true",
+        help="Nạp thêm chunk mới vào index sẵn có (chạy sau mỗi đợt nạp lớn)",
+    )
     parser.add_argument("--table", default=None, help="Tên bảng (mặc định LANCEDB_TABLE)")
     parser.add_argument(
         "--uri", default=None, help="Ghi đè LANCEDB_URI (mặc định az://<container>/lancedb)"
@@ -734,7 +778,7 @@ def main(argv: list[str] | None = None) -> int:
     cfg = get_lancedb_config()
     target_table = args.table or cfg["table"]
 
-    if args.build_indexes:
+    if args.build_indexes or args.optimize_indexes:
         try:
             db_obj = connect_lancedb(uri=args.uri, local_path=args.local_path)
             if not _table_exists(db_obj, target_table):
@@ -750,12 +794,17 @@ def main(argv: list[str] | None = None) -> int:
                 )
                 return 1
             table = db_obj.open_table(target_table)
-            index_result = ensure_lancedb_indexes(
-                table, vector_index_min_rows=args.vector_index_min_rows
-            )
+            if args.build_indexes:
+                action = "build-indexes"
+                index_result = ensure_lancedb_indexes(
+                    table, vector_index_min_rows=args.vector_index_min_rows
+                )
+            else:
+                action = "optimize-indexes"
+                index_result = optimize_lancedb_indexes(table)
             print(
                 json.dumps(
-                    {"action": "build-indexes", "table": target_table, **index_result},
+                    {"action": action, "table": target_table, **index_result},
                     ensure_ascii=False,
                     indent=2,
                 )
@@ -764,7 +813,7 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps({"error": str(exc)}, ensure_ascii=False), file=sys.stderr)
             return 1
 
-    if args.stats or not args.build_indexes:
+    if args.stats or not (args.build_indexes or args.optimize_indexes):
         stats = lancedb_stats(
             table_name=target_table, local_path=args.local_path, uri=args.uri
         )

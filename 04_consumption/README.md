@@ -13,7 +13,7 @@ Tầng tiêu thụ dữ liệu của Vietnam News AI Lakehouse:
 - **Streamlit News RAG & Semantic Search** (`04_consumption/streamlit_rag/`):
   - Qdrant Cloud `vn-news-lakehouse` + `intfloat/multilingual-e5-small`
   - LLM qua AMD Token Lab (OpenAI-compatible): `Qwen4-35B-A3B` (mặc định),
-    `DeepSeek-V4-Flash-0731`, `Qwen3.8-27B`; fallback Gemini nếu chỉ có `GEMINI_API_KEY`.
+    `DeepSeek-V4-Flash`, `Qwen3.8-27B`; fallback Gemini nếu chỉ có `GEMINI_API_KEY`.
   - Chạy: `streamlit run 04_consumption/streamlit_rag/app_rag.py`
   - Chi tiết: `04_consumption/streamlit_rag/README.md`
 
